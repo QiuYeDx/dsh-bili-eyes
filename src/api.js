@@ -23,7 +23,7 @@ import { loadDrafts, readAudit, todayCounts, confirm, deleteSent, deletedIds, vi
 import { sessionContext, gateKind, hello, recentJudgments } from './gate.js';
 import { ALL_TOOLS } from './tool-list.js';
 import { checkBridge } from './adapters/dsh-qq.js';
-import { loadEngine, saveEngine, engineLock, engineCount, ACTION_TEXT, CATS } from './engine.js';
+import { loadEngine, saveEngine, engineLock, engineCount, ACTION_TEXT, CATS, NOTE_MAX } from './engine.js';
 import { pollGuard, videoList, togglePatch } from './guard.js';
 import { asrView, saveAsr, clearAsr, testAsr } from './asr-config.js';
 import { patchStatus, applyPatches, findBridgeDirs, patchCheck } from './adapters/dsh-qq-patch.js';
@@ -454,7 +454,7 @@ async function postAction(body, ctx) {
       const bvid = String(body.bvid ?? '');
       if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) throw new InputError('BV 号不对');
       const text = String(body.text ?? '').trim();
-      if (text.length > 1000) throw new InputError('问答备忘最多 1000 个字');
+      if (Array.from(text).length > NOTE_MAX) throw new InputError(`问答备忘最多 ${NOTE_MAX} 个字`);
       return engineLock(() => { const st = loadEngine(); if (text) st.notes[bvid] = text; else delete st.notes[bvid]; saveEngine(st); return { ok: true }; });
     }
     case 'autoSurfNow': return { run: await autoSurfNow({ ask: ctx.ask?.() ?? null, log: ctx.log }) };

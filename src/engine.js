@@ -16,6 +16,8 @@ export const ENGINE_FILE = path.join(DATA_DIR, 'engine.json');
 const KEEP_DECISIONS = 400;
 const SENT = new Set(['ok', 'hidden']);
 export const CATS = { question: '问题', chat: '闲聊', owner: '要主人处理', skip: '不回' };
+/** 每个视频的问答备忘最多几个字：设置页按它校验，提示词里也整段贴进去（两边用同一个数）。 */
+export const NOTE_MAX = 1000;
 export const ACTION_TEXT = { replied: '回了', draft: '起草了，等主人同意', notified: '转告主人', skipped: '跳过', failed: '没成功', held: '等会儿再处理' };
 const SOURCE_TEXT = { guard: '守评论区', inbox: '收件箱' };
 
@@ -91,7 +93,7 @@ export function buildPrompt(cfg, items, { notes = {}, videos = {} } = {}) {
     parts.push([
       `【视频】《${clip(list[0].x.title || v.title || key, 60)}》${list[0].x.bvid ? ` ${list[0].x.bvid}` : ''}${list[0].x.ownerVideo ? '（这是主人的投稿）' : ''}`,
       v.desc ? `简介：${clip(v.desc, 300)}` : '',
-      note ? `主人写的问答备忘：${clip(note, 800)}` : '',
+      note ? `主人写的问答备忘：${clip(note, NOTE_MAX)}` : '',
       ...list.map(({ x, k }) => `[${k}] ${x.user?.name || `UID ${x.user?.mid ?? '?'}`}${x.mine ? `（在回复你之前说的「${clip(x.mine, 60)}」）` : ''}：${clip(x.text, 300)}`),
     ].filter(Boolean).join('\n'));
   }

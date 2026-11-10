@@ -3,6 +3,12 @@
 这个文件记录 dsh-bili-eyes（B站伙伴）每个版本的变化，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 还没发布的改动写在最上面标着「（未发布）」的那一节，发版时换成日期，底下的链接改成指向 tag。
 
+## [0.8.4]（未发布）
+
+### 修复
+
+- **问答备忘整段给她看**：设置页里每个视频的问答备忘可以写 1000 字，但守评论区、收件箱调模型时只贴了前 800 字，后面写的她看不到（用户在评论区问备忘怎么用时对代码发现的）。现在两边用同一个上限，写多少她就看到多少；字数按完整字符算，emoji 不再算成两个字。
+
 ## [0.8.3] - 2026-11-09
 
 这一版有两件事。一是**安装检查会提醒 dsh-qq 桥接的补丁没打**：只想让她在群里看视频、没碰过门卫的人，原来不知道要「一键适配」，群里的 B站分享卡片她只看到「[卡片消息]」。二是修**自己逛的点赞、收藏大多发不出去**：一圈里连着做几件事时没等够间隔，都被「离上一次写操作太近」拦下了。
@@ -208,6 +214,7 @@
 
 - `bili_look` / `bili_look_zoom`：看 B站视频。分镜图（格号烧在图上）+ 每格的时间和台词 + 标题、UP、标签、简介、热评、弹幕热词和最密集的时段；放大看某几秒。只读，只认 B站。
 
+[0.8.4]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.8.3...HEAD
 [0.8.3]: https://github.com/QiuYeDx/dsh-bili-eyes/releases/tag/v0.8.3
 [0.8.2]: https://github.com/QiuYeDx/dsh-bili-eyes/releases/tag/v0.8.2
 [0.8.1]: https://github.com/QiuYeDx/dsh-bili-eyes/releases/tag/v0.8.1

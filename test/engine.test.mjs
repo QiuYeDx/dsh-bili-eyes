@@ -60,6 +60,13 @@ test('提示词：身份、称呼、口吻、字数和问答备忘都拼进去',
   assert.match(p.user, /\[1\] 路人1：评论1/);
 });
 
+test('问答备忘写满上限也整段进提示词（设置页允许多少，她就看到多少）', async () => {
+  const { NOTE_MAX } = await import('../src/engine.js');
+  const note = '问'.repeat(NOTE_MAX - 3) + '最后句';
+  const p = buildPrompt(cfgOf(), [item(1)], { notes: { BV1xx411c7mD: note } });
+  assert.ok(p.user.includes(note), '末尾的字也在');
+});
+
 test('处理一批：主人、自己、太久的直接跳过；问题直接回，带上对谁、额度和间隔', async () => {
   const calls = [];
   const fakeRequest = async (req) => { calls.push(req); return { status: 'sent', text: '回复发出去了' }; };
