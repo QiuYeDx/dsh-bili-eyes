@@ -29,7 +29,7 @@ function fakeLlm(turns) {
   return {
     seen,
     async *stream(opts) {
-      seen.push(JSON.parse(JSON.stringify({ messages: opts.messages, tools: Boolean(opts.tools), effort: opts.reasoningEffort })));
+      seen.push(JSON.parse(JSON.stringify({ messages: opts.messages, tools: Boolean(opts.tools), effort: opts.reasoningEffort, sessionId: opts.sessionId })));
       const t = turns.shift() ?? { text: '{"picks":[]}' };
       if (t.calls) {
         for (const [i, c] of t.calls.entries()) yield { type: 'block-end', index: i, block: { type: 'tool-call', id: `call${seen.length}-${i}`, name: c[0], arguments: JSON.stringify(c[1]) } };
@@ -117,4 +117,22 @@ test('顺着逛：连着 3 步没有新东西就收尾', async () => {
   await explore({ direction: '', picks: 1 }, { llm, target, client: fakeClient(), cfg: { ...cfg, surfSteps: 12 }, trailsFile: path.join(tmp, 't5.json') });
   assert.equal(llm.seen.length, 6);
   assert.equal(llm.seen.at(-1).tools, false);
+});
+
+test('顺着逛：同一圈多轮调用共用同一个 sessionId（传入优先，否则自动生成）', async () => {
+  const llm1 = fakeLlm([
+    { calls: [['search', { query: 'a' }]] },
+    { calls: [['open_video', { ref: 'V1' }]] },
+    { calls: [['finish', { picks: [{ ref: 'V1', note: 'ok' }] }]] },
+  ]);
+  await explore({ direction: 'a', picks: 1 }, { llm: llm1, target, sessionId: 'sess-99', client: fakeClient(), cfg, trailsFile: path.join(tmp, 't6.json') });
+  assert.deepEqual(llm1.seen.map((x) => x.sessionId), ['sess-99', 'sess-99', 'sess-99']);
+
+  const llm2 = fakeLlm([
+    { calls: [['search', { query: 'a' }]] },
+    { text: '{"picks":[]}' },
+  ]);
+  await explore({ direction: 'a', picks: 1 }, { llm: llm2, target, client: fakeClient(), cfg, trailsFile: path.join(tmp, 't7.json') });
+  assert.match(llm2.seen[0].sessionId, /^bili-eyes-surf-[0-9a-f-]+$/);
+  assert.equal(llm2.seen[1].sessionId, llm2.seen[0].sessionId);
 });

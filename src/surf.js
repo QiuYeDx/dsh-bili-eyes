@@ -175,7 +175,7 @@ async function surfImpl(args, { cfg = loadConfig(), ask = null, log = () => {}, 
     try {
       const seenNow = loadSeen(seenFile, now);
       const t0 = Date.now();
-      const r = await explore({ direction, picks, taste: cfg.surfTaste }, { llm: ask.llm, target: ask.target, effort: await ask.effort?.(), client, cfg, seen: seenNow, log });
+      const r = await explore({ direction, picks, taste: cfg.surfTaste }, { llm: ask.llm, target: ask.target, effort: await ask.effort?.(), sessionId: ask.sessionId, client, cfg, seen: seenNow, log });
       if (r.picks.length) {
         for (const p of r.picks) { seenNow[p.bvid] = now; rememberUp({ mid: p.mid, name: p.author, bvid: p.bvid, title: p.title, how: 'surf' }); }
         saveSeen(seenNow, seenFile);

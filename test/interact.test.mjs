@@ -607,3 +607,25 @@ test('收藏的说法：「取消收藏吧」是同意取消，「别取消」�
   assert.equal(judge(m('收藏吧'), 6, 'fav'), 'yes');
   assert.equal(judge(m('存一下'), 6, 'fav'), 'yes');
 });
+
+test('makeAsk：调 llm.stream 时带上 sessionId（有会话用会话 id，后台自动生成）', async () => {
+  const { makeAsk } = await import('../src/interact.js');
+  const seen = [];
+  const llm = {
+    async *stream(opts) {
+      seen.push(opts);
+      yield { type: 'text-delta', text: 'ok' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const cfg = cfgOf({ surfModel: 'opencode-go/test-model' });
+  const fromSession = makeAsk(llm, { agent: { session: { id: 'sess-42' } } }, cfg);
+  assert.equal(fromSession.sessionId, 'sess-42');
+  await fromSession({ system: 's', user: 'u' });
+  assert.equal(seen[0].sessionId, 'sess-42');
+
+  const fromBg = makeAsk(llm, null, cfg);
+  assert.match(fromBg.sessionId, /^bili-eyes-[0-9a-f-]+$/);
+  await fromBg({ system: 's', user: 'u' });
+  assert.equal(seen[1].sessionId, fromBg.sessionId);
+});
