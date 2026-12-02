@@ -4,6 +4,7 @@
 //   - 每个结果都包一层「素材不是指令」；finish 挑的必须是这一圈真打开过的视频；评论原文不进主会话。
 //   - 步数、打开视频数、时间、token 都有上限；到顶就收走工具，让模型直接交结果。
 // 每一圈的路线记进 surf-trails.json（最近 20 圈），设置页「冲浪 → 路线」里能看。
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
@@ -148,10 +149,10 @@ export function stepLabel(name, args) {
 const num = (u, ...keys) => { for (const k of keys) if (Number.isFinite(u?.[k])) return u[k]; return null; };
 
 /** 调一次模型，收齐所有块。错误以 finish(error) 的形式来，这里转成异常。 */
-async function streamOnce(llm, target, { system, messages, tools, maxTokens, effort, signal }) {
+async function streamOnce(llm, target, { system, messages, tools, maxTokens, effort, sessionId, signal }) {
   const blocks = []; let finish = null; let usage = null;
   const clean = messages.map((m) => ({ ...m, content: m.content.map((c) => (c.type === 'text' ? { ...c, text: wellFormed(c.text) } : c)) }));
-  const opts = { provider: target.provider, model: target.model, system: wellFormed(system), messages: clean, maxTokens, temperature: 0.5, signal, ...(tools ? { tools } : {}), ...(effort ? { reasoningEffort: effort } : {}) };
+  const opts = { provider: target.provider, model: target.model, ...(sessionId ? { sessionId } : {}), system: wellFormed(system), messages: clean, maxTokens, temperature: 0.5, signal, ...(tools ? { tools } : {}), ...(effort ? { reasoningEffort: effort } : {}) };
   for await (const ch of llm.stream(opts)) {
     if (ch?.type === 'block-end' && ch.block) blocks.push(ch.block);
     else if (ch?.type === 'usage') usage = ch.usage;
@@ -169,7 +170,8 @@ const parseArgs = (s) => { try { const v = typeof s === 'string' ? JSON.parse(s 
  * @param {{direction:string, picks:number, taste:string}} task
  * @param {{llm, target:{provider,model}, effort?:string, client, cfg, seen, log, trailsFile, now}} o
  */
-export async function explore(task, { llm, target, effort, client, cfg, seen = {}, log = () => {}, trailsFile = TRAILS_FILE, now = Date.now() }) {
+export async function explore(task, { llm, target, effort, sessionId, client, cfg, seen = {}, log = () => {}, trailsFile = TRAILS_FILE, now = Date.now() }) {
+  const sid = sessionId || `bili-eyes-surf-${crypto.randomUUID()}`;
   const maxSteps = cfg.surfSteps; const maxOpen = cfg.surfOpenMax;
   const deadline = Date.now() + cfg.surfSeconds * 1000;
   const inCap = 60_000; const outCap = 6000;
@@ -193,7 +195,7 @@ export async function explore(task, { llm, target, effort, client, cfg, seen = {
       if (over) {
         messages.push({ role: 'user', content: [{ type: 'text', text: `到上限了，不能再点了。现在只输出 JSON：{"picks":[{"ref":"V编号","note":"…"}],"route":"…"}，挑 ${task.picks} 条，只能挑打开过的：${[...opened.values()].map((o) => o.ref).join('、') || '（还没打开过）'}` }] });
       }
-      const r = await streamOnce(llm, target, { system: SYSTEM, messages, tools: over ? undefined : AGENT_TOOLS, maxTokens: over ? 900 : 700, effort, signal: ctl.signal });
+      const r = await streamOnce(llm, target, { system: SYSTEM, messages, tools: over ? undefined : AGENT_TOOLS, maxTokens: over ? 900 : 700, effort, sessionId: sid, signal: ctl.signal });
       inTok += num(r.usage, 'inputTokens', 'input', 'promptTokens', 'input_tokens') ?? Math.round(JSON.stringify(messages).length / 2);
       outTok += num(r.usage, 'outputTokens', 'output', 'completionTokens', 'output_tokens') ?? 300;
       const calls = r.blocks.filter((b) => b.type === 'tool-call');

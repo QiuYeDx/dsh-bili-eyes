@@ -1,4 +1,5 @@
 // 工具层：把模型给的参数（链接、rpid、收件箱编号）换成写操作要的参数，交给 act.js；收件箱轮询也在这里。
+import crypto from 'node:crypto';
 import { loadConfig, DEFAULTS, isFriend } from './config.js';
 import { videoUp, videoAudience, replyAudience } from './audience.js';
 import { loadCredential } from './credential.js';
@@ -347,12 +348,13 @@ export async function lowestEffort(llm, target) {
 export function makeAsk(llm, exec, cfg, host = null) {
   const target = modelTarget(llm, exec, cfg, host);
   if (!target) return null;
+  const sessionId = sessionIdOf(exec) || `bili-eyes-${crypto.randomUUID()}`;
   let effort;   // 第一次调用时查
   const ask = async ({ system, user, maxTokens = 800, timeoutMs = 90_000 }) => {
     if (effort === undefined) effort = (await lowestEffort(llm, target)) ?? null;
     let out = '';
     const signal = AbortSignal.timeout(timeoutMs);
-    for await (const chunk of llm.stream({ provider: target.provider, model: target.model, system: wellFormed(system), messages: [{ role: 'user', content: [{ type: 'text', text: wellFormed(user) }] }], maxTokens, temperature: 0.3, signal, ...(effort ? { reasoningEffort: effort } : {}) })) {
+    for await (const chunk of llm.stream({ provider: target.provider, model: target.model, sessionId, system: wellFormed(system), messages: [{ role: 'user', content: [{ type: 'text', text: wellFormed(user) }] }], maxTokens, temperature: 0.3, signal, ...(effort ? { reasoningEffort: effort } : {}) })) {
       if (chunk?.type === 'text-delta') out += chunk.text;
       if (chunk?.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
         throw new Error(chunk.reason.failure?.message || chunk.reason.failure?.code || chunk.reason.kind);
@@ -363,6 +365,7 @@ export function makeAsk(llm, exec, cfg, host = null) {
   // bili_surf 的「顺着逛」要自己多轮调模型：把模型服务和目标挂在 ask 上带过去
   ask.llm = llm;
   ask.target = target;
+  ask.sessionId = sessionId;
   ask.effort = async () => { if (effort === undefined) effort = (await lowestEffort(llm, target)) ?? null; return effort ?? undefined; };
   return ask;
 }
