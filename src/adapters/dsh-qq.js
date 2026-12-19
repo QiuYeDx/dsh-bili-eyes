@@ -180,7 +180,7 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
     async notify({ kind, text, items }) {
       const s = settings();
       const t = kind === 'recommend' ? RECOMMEND : kind === 'comments' ? COMMENTS : kind === 'drafts' ? DRAFTS : INBOX;
-      const body = String(text ?? '').slice(0, kind === 'recommend' ? 600 : 700);
+      const body = cut(String(text ?? ''), kind === 'recommend' ? 600 : 700);
       try {
         await wake(s, t, body);
         log(kind === 'recommend' ? `dsh-qq：已叫醒她推荐给主人（${items?.[0]?.title ?? ''}）` : kind === 'comments' ? 'dsh-qq：已叫醒她跟主人说评论区的情况' : kind === 'drafts' ? `dsh-qq：已叫醒她问主人同不同意（${Array.isArray(items) ? items.length : '?'} 个草稿）` : `dsh-qq：已叫醒她处理收件箱（${Array.isArray(items) ? items.length : '?'} 条）`);

@@ -4,6 +4,9 @@
 // 每条都记进 engine.json 的 decisions，设置页「互动 → 守评论区」里能看到。
 // 写操作还是走 act.js 的 request：全部停下、风控暂停、正文检查、间隔、核实可见性都照旧。
 import fs from 'node:fs';
+import { BudgetError } from './model-usage.js';
+import { createHash } from 'node:crypto';
+import { notificationBatch, sendLimited } from './notifications.js';
 import path from 'node:path';
 import { DATA_DIR, permFor, MODE_TEXT } from './config.js';
 import { clip } from './look.js';
@@ -18,7 +21,7 @@ const SENT = new Set(['ok', 'hidden']);
 export const CATS = { question: '问题', chat: '闲聊', owner: '要主人处理', skip: '不回' };
 /** 每个视频的问答备忘最多几个字：设置页按它校验，提示词里也整段贴进去（两边用同一个数）。 */
 export const NOTE_MAX = 1000;
-export const ACTION_TEXT = { replied: '回了', draft: '起草了，等主人同意', notified: '转告主人', skipped: '跳过', failed: '没成功', held: '等会儿再处理' };
+export const ACTION_TEXT = { replied: '回了', draft: '起草了，等主人同意', notified: '转告主人', skipped: '跳过', failed: '没成功', manual: '待人工处理', held: '等会儿再处理' };
 const SOURCE_TEXT = { guard: '守评论区', inbox: '收件箱' };
 
 /** 跳到这条评论所在的楼：视频链接 + #reply{楼层}（B站网页会滚到那条评论，楼中楼在它下面）。 */
@@ -38,6 +41,8 @@ export function loadEngine(file = ENGINE_FILE) {
       videos: g.videos && typeof g.videos === 'object' ? g.videos : {},   // bvid → {aid, title, desc, pubdate}
       videosAt: Number(g.videosAt) || 0,
       cursors: g.cursors && typeof g.cursors === 'object' ? g.cursors : {},   // aid → 看到哪条评论（时间，毫秒）
+      cursorIds: g.cursorIds ?? {},
+      scans: g.scans ?? {},
       pending: Array.isArray(g.pending) ? g.pending : [],
       lastPoll: Number(g.lastPoll) || 0,
       lastError: String(g.lastError ?? ''),
@@ -109,9 +114,11 @@ export function parseVerdicts(text, n) {
   if (!Array.isArray(arr)) return [];
   const out = new Map();
   for (const v of arr) {
-    const k = Math.round(Number(v?.k));
-    if (!(k >= 1 && k <= n) || out.has(k)) continue;
-    const cat = Object.hasOwn(CATS, v?.cat) ? v.cat : 'skip';
+    const k = Number(v?.k);
+    if (!Number.isInteger(k) || k < 1 || k > n || out.has(k)) continue;
+    if (typeof v?.cat !== 'string' || !Object.hasOwn(CATS, v.cat)) continue;
+    if (v.reply != null && typeof v.reply !== 'string') continue;
+    const cat = v.cat;
     out.set(k, { k, cat, reply: String(v?.reply ?? '').trim(), why: clip(String(v?.why ?? '').trim(), 80), note: clip(String(v?.note ?? '').trim(), 120) });
   }
   return [...out.values()];
@@ -172,12 +179,13 @@ export function plan(cfg, v, { chance, rand = Math.random } = {}) {
  * held 的（离上一次回复太近、模型出错）调用方留着下次再来。
  * @param {{cfg, ask, client, selfMid, ownerName?, st?, now?, rand?, deps?:{request, notify}}} o
  */
-export async function processBatch(items, { cfg, ask, client, selfMid = 0, ownerName = '', st = loadEngine(), now = Date.now(), rand = Math.random, deps = {} } = {}) {
+export async function processBatch(items, { cfg, ask, client, selfMid = 0, ownerName = '', st = loadEngine(), now = Date.now(), rand = Math.random, beforeSend, signal, deps = {} } = {}) {
   const d = { request: actRequest, ...deps };
   const results = [];
   const decide = (x, action, extra = {}) => {
     const rec = { id: `${x.source}-${x.key}`, at: now, source: x.source, key: x.key, bvid: x.bvid ?? '', title: x.title ?? '', oid: String(x.oid ?? ''), rpid: String(x.rpid ?? x.parent ?? ''), root: String(x.root ?? ''), url: threadLink(x.url, x.root), user: x.user ?? {}, text: clip(x.text, 300), commentAt: x.at ?? 0, action, ...extra };
     if (action !== 'held') {
+      delete x.retry;
       st.decisions = st.decisions.filter((r) => r.id !== rec.id);
       st.decisions.push(rec);
     }
@@ -190,6 +198,11 @@ export async function processBatch(items, { cfg, ask, client, selfMid = 0, owner
   // 不用问模型就能定的
   const todo = [];
   for (const x of items) {
+    if (signal?.aborted) return { results };
+    if (x.sending) {
+      decide(x, 'manual', { why: '上次发送时进程中断，请先核实 B站记录，避免重复回复' });
+      continue;
+    }
     if (cfg.ownerMid && Number(x.user?.mid) === Number(cfg.ownerMid)) { decide(x, 'skipped', { cat: 'skip', why: '主人自己的评论' }); continue; }
     if (selfMid && Number(x.user?.mid) === Number(selfMid)) { decide(x, 'skipped', { cat: 'skip', why: '是她自己的评论' }); continue; }
     if (x.at && now - x.at > cfg.engMaxAgeHours * 3600_000) { decide(x, 'skipped', { cat: 'skip', why: `评论超过 ${cfg.engMaxAgeHours} 小时了` }); continue; }
@@ -201,6 +214,7 @@ export async function processBatch(items, { cfg, ask, client, selfMid = 0, owner
   // 回给谁：守评论区都在主人的投稿下；收件箱的看是谁的视频（查不到就按能套上的几格里最严的算）
   // 后台没有「主人开口」这回事：那一格是「关」或「主人开口才做」的都回不了
   for (const x of todo) {
+    if (signal?.aborted) return { results };
     const upMid = x.source === 'guard' ? Number(cfg.ownerMid) || null
       : Number(x.type ?? 1) === 1 && client?.view ? (await (d.videoUp ?? videoUp)(client, x.oid)) || null : null;
     x.audience = replyAudience(cfg, { mid: x.user?.mid, upMid });
@@ -214,25 +228,67 @@ export async function processBatch(items, { cfg, ask, client, selfMid = 0, owner
     todo.splice(0, todo.length, ...todo.filter((x) => !cannot(x)));
     if (!todo.length) return { results };
   }
-  if (!ask) { for (const x of todo) decide(x, 'held', { why: '没有可用的模型' }); return { results, error: '没有可用的模型' }; }
-
-  let verdicts;
-  try {
-    const p = buildPrompt(cfg, todo, { notes: st.notes, videos: st.guard.videos });
-    verdicts = parseVerdicts(await ask({ system: p.system, user: p.user, maxTokens: 400 + todo.length * 160 }), todo.length);
-  } catch (e) {
-    for (const x of todo) decide(x, 'held', { why: `模型出错：${clip(e?.message ?? e, 80)}` });
-    return { results, error: clip(e?.message ?? e, 120) };
+  // 只向模型提交尚未判定的消息。保存等待间隔/额度的结果；文字或提示词改变时使其失效。
+  const context = { notes: st.notes, videos: st.guard.videos };
+  const missing = [];
+  const known = new Map();
+  const fingerprints = new Map();
+  const duplicates = new Map();
+  for (const x of todo) {
+    const fingerprint = createHash('sha256').update(JSON.stringify([ask?.target, x.oid, x.user?.mid, buildPrompt(cfg, [x], context)])).digest('hex');
+    fingerprints.set(x, fingerprint);
+    if (x.retry?.fingerprint !== fingerprint) delete x.retry;
+    if (x.retry?.verdict) known.set(x, x.retry.verdict);
+    else {
+      // 同一批里同一用户在同一视频发的相同内容只判断一次，权限和楼层仍逐条核对。
+      if (duplicates.has(fingerprint)) duplicates.get(fingerprint).push(x);
+      else { duplicates.set(fingerprint, [x]); missing.push(x); }
+    }
   }
-  const byK = new Map(verdicts.map((v) => [v.k, v]));
+  let error = '', budgetBlocked = false;
+  if (signal?.aborted) return { results };
+  if (missing.length) {
+    try {
+      if (!ask) throw new Error('没有可用的模型');
+      const p = buildPrompt(cfg, missing, context);
+      const output = await ask({ ...p, maxTokens: 400 + missing.length * 160 });
+      for (const v of parseVerdicts(output, missing.length)) {
+        const x = missing[v.k - 1];
+        for (const copy of duplicates.get(fingerprints.get(x))) known.set(copy, v);
+      }
+      if (known.size !== todo.length) error = '模型返回不完整或格式不对';
+    } catch (e) { budgetBlocked = e instanceof BudgetError; error = clip(e?.message ?? e, 120); }
+  }
   const entries = readAudit(2000);
   const chance = source === 'guard' ? cfg.guardChatChance : cfg.inboxChatChance;
 
   for (let i = 0; i < todo.length; i += 1) {
+    if (signal?.aborted) break;
     const x = todo[i];
-    const v = byK.get(i + 1) ?? { cat: 'skip', reply: '', why: '模型没给判断', note: '' };
+    const v = known.get(x);
+    const fingerprint = fingerprints.get(x);
+    if (!v) {
+      if (budgetBlocked) {
+        const midnight = new Date(now);
+        midnight.setHours(24, 0, 0, 0);
+        x.retry = { ...x.retry, fingerprint, after: Math.min(midnight.getTime(), now + 5 * 60000) };
+        decide(x, 'held', { why: error });
+        continue;
+      }
+      const attempts = (x.retry?.attempts ?? 0) + 1;
+      if (attempts >= 3) decide(x, 'manual', { why: '连续 3 次无法判断，请人工处理：' + error });
+      else {
+        x.retry = { attempts, after: now + attempts * 60_000, fingerprint };
+        decide(x, 'held', { why: error });
+      }
+      continue;
+    }
     const base = { cat: v.cat, why: v.why, note: v.note, draftText: v.reply };
-    let p = plan(cfg, v, { chance, rand });
+    const defer = (seconds, why) => {
+      x.retry = { after: now + seconds * 1000, fingerprint, verdict: v };
+      decide(x, 'held', { ...base, why });
+    };
+    let p = plan(cfg, v, { chance, rand: x.retry?.verdict ? () => 0 : rand });
     if (p.act === 'write' && mode === 'notify') p = { act: 'notify', why: '档位是「只告诉主人」' };
     if (p.act === 'write' && cannot(x)) p = { act: 'skip', why: permWhy(x) };
     if (p.act === 'skip') { decide(x, 'skipped', { ...base, why: p.why || v.why }); continue; }
@@ -240,7 +296,12 @@ export async function processBatch(items, { cfg, ask, client, selfMid = 0, owner
 
     // 回复之前的硬规则
     if (roundsIn(entries, x.root) >= cfg.engRounds) { decide(x, 'skipped', { ...base, why: `这条楼里已经回过 ${cfg.engRounds} 次了` }); continue; }
-    if (repliedLastHour(st.decisions, x.oid, now) >= cfg.engPerVideoHour) { decide(x, 'held', { ...base, why: `这个视频这一小时已经回了 ${cfg.engPerVideoHour} 条` }); continue; }
+    if (repliedLastHour(st.decisions, x.oid, now) >= cfg.engPerVideoHour) {
+      const times = st.decisions.filter((r) => r.action === 'replied' && String(r.oid) === String(x.oid)).map((r) => r.at).sort((a, b) => b - a);
+      const next = (times[cfg.engPerVideoHour - 1] ?? now) + 3600_000;
+      defer(Math.ceil((next - now) / 1000), `这个视频这一小时已经回了 ${cfg.engPerVideoHour} 条`);
+      continue;
+    }
     if (x.source === 'guard' && cfg.engRespectOwner && cfg.ownerMid && client?.commentReplies && Number(x.replies) > 0) {
       const thread = await client.commentReplies(x.oid, x.root, { n: 20 }).catch(() => null);
       if (thread?.list?.some((r) => Number(r.mid) === Number(cfg.ownerMid))) { decide(x, 'skipped', { ...base, why: '主人已经回过这条了' }); continue; }
@@ -257,7 +318,8 @@ export async function processBatch(items, { cfg, ask, client, selfMid = 0, owner
     // 记进审计：回的是谁、对方原话、能直接跳到那条楼的链接（「互动 → 记录」里显示）
     const target = { oid: String(x.oid), type: x.type ?? 1, root: String(x.root), parent: String(x.parent), bvid: x.bvid ?? '', title: x.title ?? '', url: threadLink(x.url, x.root), to: x.user?.name ?? '', quote: clip(x.text, 80), engine: x.source };
     const quota = cfg.engQuotaShared ? null : { max: cfg.engPerDay, count: engineCount, label: `${SOURCE_TEXT[x.source]}回复` };
-    const r = await d.request({
+    // 写请求结果不确定时交给主人核实，绝不按模型读取失败的规则重发。
+    const req = {
       kind: 'reply',
       payload: { oid: String(x.oid), type: x.type ?? 1, root: String(x.root), parent: String(x.parent), text, ...(x.inbox ? { inbox: x.inbox } : {}) },
       preview: `回复 ${x.user?.name || '对方'}：${clip(text, 60)}`,
@@ -266,15 +328,22 @@ export async function processBatch(items, { cfg, ask, client, selfMid = 0, owner
       ...(quota ? { quota } : {}),
       maxPerParent: cfg.engRounds,
       gapSeconds: cfg.engGapSeconds,
-    }, { cfg, client, via: 'background' });
+    };
+    // 请求前写入标记，调用方保存批次结果时再一并清除。
+    if (signal?.aborted) break;
+    beforeSend?.(x);
+    let r;
+    try { r = await d.request(req, { cfg, client, via: 'background', signal }); }
+    catch (e) { r = { status: 'failed', text: '发送结果待核实：' + clip(e?.message ?? e, 100) }; }
+    if (r.cancelled) { decide(x, 'held', { why: '本轮已取消' }); break; }
     if (r.status === 'sent') decide(x, 'replied', { ...base, reply: text, result: clip(r.text, 120) });
     else if (r.status === 'hidden') decide(x, 'replied', { ...base, reply: text, result: clip(r.text, 160), hidden: true });
     else if (r.status === 'draft') decide(x, 'draft', { ...base, reply: text, draft: r.draft?.id ?? null });
-    else if (r.wait) decide(x, 'held', { ...base, why: `离上一次回复太近（${r.wait} 秒后）` });
+    else if (r.wait) defer(r.wait, `离上一次回复太近（${r.wait} 秒后）`);
     else decide(x, r.status === 'failed' ? 'failed' : 'skipped', { ...base, reply: text, why: clip(r.text, 120) });
     if (r.status === 'failed' || r.status === 'hidden') break;   // 被拦了就别接着发
   }
-  return { results };
+  return { results, error: error || undefined };
 }
 
 // ── 告诉主人 ──────────────────────────────────────────────────────────────
@@ -285,26 +354,34 @@ export function reportLines(results, report) {
     const who = r.user?.name || '有人';
     const where = r.title ? `《${clip(r.title, 24)}》` : '';
     if (r.action === 'notified') lines.push(`· ${where}${who}：「${clip(r.text, 60)}」—— ${r.note || r.why || '这条要主人自己看看'}${r.url ? ` ${r.url}` : ''}${r.draftText ? `（我本来想这样回：${clip(r.draftText, 50)}）` : ''}`);
+    else if (r.action === 'manual') lines.push(`· ${where}${who}：「${clip(r.text, 60)}」—— ${clip(r.why, 80)}${r.url ? ' ' + r.url : ''}`);
     else if (r.action === 'draft') lines.push(`· ${where}${who}：「${clip(r.text, 50)}」—— 我起草了回复 #${r.draft}：「${clip(r.reply, 60)}」，等主人同意（同意后用 bili_confirm({draft: ${r.draft}}) 发出）`);
     else if (r.action === 'replied' && report !== 'none') lines.push(`· ${where}${who}：「${clip(r.text, 50)}」—— 我在这条下面回了：「${clip(r.reply, 60)}」${r.hidden ? '（被 B站设成了仅自己可见）' : ''}${r.url ? ` ${r.url}` : ''}`);
     else if (r.action === 'failed' && report !== 'none') lines.push(`· ${where}${who}：「${clip(r.text, 40)}」—— 想回但没成功：${clip(r.why, 60)}`);
     else if (r.action === 'skipped' && report === 'all') lines.push(`· ${where}${who}：「${clip(r.text, 40)}」—— 没回（${clip(r.why, 40)}）`);
   }
-  return report === 'auto' ? lines.filter((l) => !l.includes('—— 没回')) : lines;
+  return lines;
 }
 
 /**
  * 把要说的交给门卫（比如叫醒她在 QQ 私聊里告诉主人）。每小时次数和收件箱共用 inboxNotifyPerHour。
  * 返回是否送出去了；没送出去的行留在 st.pendingReport 里下次再说。
  */
-export async function sendReport(lines, { cfg, st = loadEngine(), now = Date.now(), notifyImpl = gateNotify } = {}) {
-  const all = [...(st.pendingReport ?? []), ...lines];
-  if (!all.length) return false;
-  st.notifiedAt = st.notifiedAt.filter((t) => now - t < 3600_000);
-  if (gateKind(cfg) === 'builtin' || st.notifiedAt.length >= cfg.inboxNotifyPerHour) { st.pendingReport = all.slice(-20); return false; }
+export async function sendReport(lines, { cfg, st = loadEngine(), now = Date.now(), notifyImpl = gateNotify, persist, signal } = {}) {
+  // 未启用转达时只保留本地处理记录，避免日后接入门卫时把历史消息全发出去。
+  if (gateKind(cfg) === 'builtin' || !cfg.inboxNotifyPerHour) return false;
+  const backlog = st.pendingReport.length;
+  st.pendingReport.push(...lines);
+  if (!st.pendingReport.length) return false;
+  persist?.(st);
+  const batch = notificationBatch(st.pendingReport, 12, (line) => line, cfg);
   const hm = new Date(now).toTimeString().slice(0, 5);
-  const text = [`B站评论区的新情况（${hm} 插件刚处理完，是新消息，不是过期提醒）：`, ...all.slice(-12), '用你自己的话简短告诉主人（别贴原样清单）；有草稿的问主人同不同意，主人同意就用 bili_confirm 发出。'].join('\n');
-  const ok = await notifyImpl(cfg, text, [], { kind: 'comments' });
-  if (ok) { st.notifiedAt.push(now); st.pendingReport = []; } else st.pendingReport = all.slice(-20);
+  const title = backlog ? 'B站评论区待转达的消息（含此前积压）：' : `B站评论区的新情况（${hm} 插件刚处理完，是新消息，不是过期提醒）：`;
+  const text = [title, ...batch, '简短告诉主人。草稿先核实是否仍在等待，主人同意后再用 bili_confirm 发出。'].join('\n');
+  const ok = await sendLimited(cfg, now, () => !signal?.aborted && notifyImpl(cfg, text, [], { kind: 'comments' }));
+  if (ok) {
+    st.pendingReport.splice(0, batch.length);
+    persist?.(st);
+  }
   return ok;
 }

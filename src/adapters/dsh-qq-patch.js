@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { ALL_TOOLS } from '../tool-list.js';
+import { ALL_TOOLS, COMMENT_NAMES } from '../tool-list.js';
 
 export function bridgeFiles(dir) {
   return {
@@ -30,7 +30,9 @@ const ANCHOR = "  'todo_write',";
 function whitelist(src, tools) {
   const at = src.indexOf('const SAFE_EXACT = new Set([');
   const found = at >= 0 && src.indexOf(ANCHOR, at) >= 0;
-  return { found, missing: found ? tools.filter((t) => !src.includes(`  '${t}', ${MARK}`)) : tools };
+  const added = (name) => src.includes(`  '${name}', ${MARK}`);
+  const obsolete = COMMENT_NAMES.filter((name) => !tools.includes(name) && added(name));
+  return { found, missing: found ? tools.filter((t) => !added(t)) : tools, obsolete };
 }
 
 // ── 2. 分享卡片 ───────────────────────────────────────────────────────────
@@ -68,13 +70,13 @@ const ERR_PATCHED = "    if (!silent && d.code !== 'MALFORMED_RESPONSE') await s
 const state = (src, patchedTest, original) => (patchedTest(src) ? 'patched' : src.includes(original) ? 'original' : 'unknown');
 
 /** 三个补丁现在的状态。{ok, error?, whitelist:{found, missing}, card, errors}（card/errors：patched / original / unknown） */
-export function patchStatus(dir) {
+export function patchStatus(dir, tools = ALL_TOOLS) {
   const f = bridgeFiles(dir);
   if (!fs.existsSync(f.restrict) || !fs.existsSync(f.bridge)) return { ok: false, error: '这个目录不像 dsh-qq 桥接（找不到 src/bridge.js 或 qq-tool-restrict.mjs）' };
   const r = read(f.restrict); const b = read(f.bridge);
   return {
     ok: true,
-    whitelist: whitelist(r, ALL_TOOLS),
+    whitelist: whitelist(r, tools),
     card: state(b, (s) => CARD_RE.test(s), CARD_ORIGINAL),
     errors: state(b, (s) => s.includes(ERR_PATCHED), ERR_ORIGINAL),
     // 桥接每次启动都重写 state/bridge.lock：比 bridge.js 旧，说明卡片、报错补丁打上之后还没重启过桥接
@@ -145,7 +147,7 @@ export function findBridgeDirs(sessions, extra = []) {
 /** 打补丁（revert=true 时还原）。返回每一项做了什么：[{item, result, text}]，result：done / skip / fail。 */
 export function applyPatches(dir, { revert = false, tools = ALL_TOOLS } = {}) {
   const f = bridgeFiles(dir);
-  const st = patchStatus(dir);
+  const st = patchStatus(dir, tools);
   if (!st.ok) throw new Error(st.error);
   const out = [];
   // 1. 白名单
@@ -157,12 +159,14 @@ export function applyPatches(dir, { revert = false, tools = ALL_TOOLS } = {}) {
     } else {
       const w = whitelist(src, tools);
       if (!w.found) out.push({ item: 'whitelist', result: 'fail', text: '白名单：没找到 SAFE_EXACT，桥接版本变了，要手工把工具名加进 qq-tool-restrict.mjs' });
-      else if (!w.missing.length) out.push({ item: 'whitelist', result: 'skip', text: '白名单：已经都在' });
+      else if (!w.missing.length && !w.obsolete.length) out.push({ item: 'whitelist', result: 'skip', text: '白名单：已经都在' });
       else {
+        // 只迁移本插件标记的旧名字，保留管理员和其他插件手写的白名单。
+        src = src.split(eol).filter((line) => !w.obsolete.some((name) => line.startsWith(`  '${name}', ${MARK}`))).join(eol);
         const at = src.indexOf(ANCHOR, src.indexOf('const SAFE_EXACT = new Set([')) + ANCHOR.length;
         src = src.slice(0, at) + w.missing.map((t) => `${eol}  '${t}', ${MARK}：B站工具（dsh-bili-eyes；写操作由插件按主人设置和门卫把关）`).join('') + src.slice(at);
         write(f.restrict, src);
-        out.push({ item: 'whitelist', result: 'done', text: `白名单：加入 ${w.missing.join('、')}` });
+        out.push({ item: 'whitelist', result: 'done', text: '白名单已更新：' + [...w.missing.map((n) => '加入 ' + n), ...w.obsolete.map((n) => '移除 ' + n)].join('，') });
       }
     }
   }
@@ -205,6 +209,7 @@ export function patchCheck(dir, configuredDir, st = patchStatus(dir)) {
   const severe = []; const minor = [];
   if (!st.whitelist.found) severe.push('桥接版本变了，找不到工具白名单（SAFE_EXACT）');
   else if (st.whitelist.missing.length) severe.push(`工具白名单缺 ${st.whitelist.missing.length} 个，QQ 里她用不了 ${st.whitelist.missing.slice(0, 4).join('、')}${st.whitelist.missing.length > 4 ? ' 等' : ''}`);
+  if (st.whitelist.obsolete?.length) severe.push('需要移除旧的工具白名单项 ' + st.whitelist.obsolete.join('、'));
   if (st.card === 'original') severe.push('分享卡片补丁没打：群里有人发 B站分享卡片时她只看到「[卡片消息]」，拿不到链接');
   else if (st.card === 'unknown') severe.push('桥接版本变了，分享卡片补丁认不出');
   if (st.errors === 'original') minor.push('偶发报错补丁没打：模型偶尔出错时群里会收到「AI 处理出错」');

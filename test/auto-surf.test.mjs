@@ -79,7 +79,7 @@ function fakes({ decision, gateOk = true } = {}) {
 
 test('逛完：自发评论 + 推荐（评论 @ 主人和自发评论是同一条视频时合成一条）+ 私信 + 门卫转达', async () => {
   const f = fakes({ decision: { comments: [{ i: 1, text: '这期讲得真清楚' }], recommend: { i: 1, why: '你肯定爱看', comment: '快来看' } } });
-  const cfg = { ...DEFAULTS, ownerMid: 42, autoSurfComment: true, autoSurfRecommend: 'notify,comment,dm', gateUrl: 'http://127.0.0.1:1/g' };
+  const cfg = { ...DEFAULTS, ownerMid: 42, permCommentOut: 'auto', permDm: 'auto', autoSurfComment: true, autoSurfRecommend: 'notify,comment,dm', gateUrl: 'http://127.0.0.1:1/g' };
   const r = await autoSurfOnce({ cfg, ask: f.ask, deps: f.deps });
   assert.ok(r.ok, r.error);
   const comments = f.calls.request.filter((c) => c.req.kind === 'comment');
@@ -95,8 +95,9 @@ test('逛完：自发评论 + 推荐（评论 @ 主人和自发评论是同一�
 
 test('逛完：没接门卫就跳过转达；不评论也不推荐的配置就不调模型', async () => {
   const f = fakes({ decision: { comments: [], recommend: { i: 2, why: '好看', comment: '' } } });
-  const r = await autoSurfOnce({ cfg: { ...DEFAULTS, ownerMid: 42, autoSurfComment: false, autoSurfRecommend: 'notify' }, ask: f.ask, deps: f.deps });
-  assert.equal(r.recommend.ways.notify, 'no-gate');
+  const r = await autoSurfOnce({ cfg: { ...DEFAULTS, ownerMid: 42, autoSurfComment: false, autoSurfRecommend: 'notify' }, ask: async () => assert.fail('无可用渠道不应调决策模型'), deps: f.deps });
+  assert.equal(r.recommend, null);
+  assert.equal(r.ok, true);
   assert.equal(f.calls.notify.length, 0);
   let asked = 0;
   const g = fakes({ decision: {} });

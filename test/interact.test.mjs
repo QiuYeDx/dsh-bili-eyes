@@ -97,9 +97,9 @@ test('门卫：群聊不可信 → auto 也起草；主人同意后 bili_confirm
   const wait = (await confirm(d.draft.id, 'send', { cfg, client, sessionId: 'grp', gateOpts: g, ...f })).text;
   assert.match(wait, /还没看到主人表态/);
   assert.match(wait, /别跟主人说只认某个词/);
-  // 看不出态度的话：原话带回去，让她知道主人说了什么
+  // 门卫可能读取了私聊，群内不能回显主人原话
   said = [{ at: Date.now() + 10, text: '这条写得怎么样' }];
-  assert.match((await confirm(d.draft.id, 'send', { cfg, client, sessionId: 'grp', gateOpts: g, ...f })).text, /「这条写得怎么样」/);
+  assert.doesNotMatch((await confirm(d.draft.id, 'send', { cfg, client, sessionId: 'grp', gateOpts: g, ...f })).text, /这条写得怎么样/);
   // 用自己的话同意也算（不要求固定的词）
   said = [{ at: Date.now() + 10, text: '是滴 发吧~' }];
   const ok = await confirm(d.draft.id, 'send', { cfg, client, sessionId: 'grp', gateOpts: g, ...f });

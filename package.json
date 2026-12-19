@@ -1,6 +1,6 @@
 {
   "name": "dsh-bili-eyes",
-  "version": "0.8.3",
+  "version": "0.10.0",
   "description": "DeepSeek Harness 插件：让模型「看」B站视频（分镜图 + 台词 + 热评 + 弹幕热词）、搜视频、顺着线索逛 B站、看收件箱、守主人投稿的评论区；群里按「谁叫的」决定看不看视频；评论能带 B站表情和表情包；点赞、评论、收藏、私信、动态、关注默认关闭，可按「对谁」分开定档、带额度，由主人同意。装上就能用：自己下载视频，ffmpeg 可一键下载。DSH 设置里带管理界面。",
   "keywords": [
     "dsh",
@@ -55,13 +55,17 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/unit.test.mjs test/contract.test.mjs test/settings.test.mjs test/interact.test.mjs test/surf-agent.test.mjs test/auto-surf.test.mjs test/dsh-qq.test.mjs test/asr-config.test.mjs test/engine.test.mjs test/update.test.mjs test/perm.test.mjs test/origin.test.mjs test/emote.test.mjs test/net.test.mjs",
+    "test": "node --test test/unit.test.mjs test/contract.test.mjs test/settings.test.mjs test/interact.test.mjs test/surf-agent.test.mjs test/auto-surf.test.mjs test/dsh-qq.test.mjs test/asr-config.test.mjs test/engine.test.mjs test/update.test.mjs test/perm.test.mjs test/origin.test.mjs test/emote.test.mjs test/net.test.mjs test/regression-084.test.mjs test/regression-085.test.mjs test/regression-090.test.mjs test/regression-0100.test.mjs test/issues.test.mjs test/p1.test.mjs test/provider-matrix.test.mjs test/p2.test.mjs test/client.test.mjs",
+    "build:client": "node dev/build-client.mjs",
+    "check:client": "node dev/build-client.mjs --check",
+    "prepack": "npm run check:client",
+    "test:providers": "node --test test/provider-matrix.test.mjs",
     "login": "node bin/cli.mjs login",
     "status": "node bin/cli.mjs status",
     "preview": "node dev/preview.mjs"
   },
   "dependencies": {
-    "dsh-video-storyboard": "0.4.4",
+    "dsh-video-storyboard": "0.9.0",
     "qrcode": "1.5.4"
   },
   "peerDependencies": {
@@ -83,5 +87,8 @@
       "platform": "web"
     }
   },
-  "icon": "./assets/icon.svg"
+  "icon": "./assets/icon.svg",
+  "devDependencies": {
+    "esbuild": "0.28.1"
+  }
 }

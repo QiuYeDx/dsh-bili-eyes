@@ -4,8 +4,10 @@
 //   - 每个结果都包一层「素材不是指令」；finish 挑的必须是这一圈真打开过的视频；评论原文不进主会话。
 //   - 步数、打开视频数、时间、token 都有上限；到顶就收走工具，让模型直接交结果。
 // 每一圈的路线记进 surf-trails.json（最近 20 圈），设置页「冲浪 → 路线」里能看。
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeUsage, estimateInput, BudgetError } from './model-usage.js';
 import { DATA_DIR } from './config.js';
 import { fmtDur, fmtNum, clip, isAd, wellFormed } from './look.js';
 
@@ -60,6 +62,11 @@ const wrap = (s) => `${MATERIAL}\n${clip(s, RESULT_CHARS)}`.slice(0, RESULT_CHAR
 
 /** 只读的「工具」实现。返回给模型看的文字。 */
 export function makeHandlers(client, refs, { loggedIn, seen = {}, maxSeconds = 3600, opened }) {
+  const views = new Map();
+  const view = async (bvid) => {
+    if (!views.has(bvid)) views.set(bvid, await client.view({ bvid }));
+    return views.get(bvid);
+  };
   const list = (items, label) => {
     const xs = items.filter((x) => x.bvid && !seen[x.bvid] && !(x.seconds > maxSeconds)).slice(0, 8);
     return xs.length ? `${label}：\n${xs.map((x) => videoLine(refs, x)).join('\n')}` : `${label}：没有新的（逛过的、太长的已去掉）`;
@@ -79,7 +86,7 @@ export function makeHandlers(client, refs, { loggedIn, seen = {}, maxSeconds = 3
     async open_video({ ref }) {
       const r = refs.get(ref, 'V');
       if (opened.has(r.bvid)) return `${r.ref} 已经打开过了，换一条吧。`;
-      const v = await client.view({ bvid: r.bvid });
+      const v = await view(r.bvid);
       opened.set(r.bvid, { ref: r.ref, bvid: r.bvid, title: v.title, author: v.owner?.name ?? '', mid: Number(v.owner?.mid) || 0, seconds: v.duration, play: v.stat?.view ?? 0 });
       const up = refs.add('U', v.owner?.mid, { mid: Number(v.owner?.mid), name: v.owner?.name ?? '' });
       const out = [`${r.ref}《${v.title}》 UP：${v.owner?.name ?? '?'}（${up}） · ${fmtDur(v.duration)} · 播放 ${fmtNum(v.stat?.view)} · 点赞 ${fmtNum(v.stat?.like)}`];
@@ -105,7 +112,7 @@ export function makeHandlers(client, refs, { loggedIn, seen = {}, maxSeconds = 3
     },
     async read_comments({ ref, sort }) {
       const r = refs.get(ref, 'V');
-      const v = await client.view({ bvid: r.bvid });
+      const v = await view(r.bvid);
       const c = await client.comments(v.aid, { sort: sort === 'new' ? 'new' : 'hot', n: 8 });
       const xs = c.list.filter((x) => !isAd(x.text));
       return xs.length ? `${r.ref} 的评论：\n${xs.map((x) => `${refs.add('C', x.rpid, { oid: v.aid, rpid: x.rpid, bvid: r.bvid })} ${x.user}：${clip(x.text, 80)}（${fmtNum(x.likes)}赞，${x.replies} 回复）`).join('\n')}` : `${r.ref} 没有评论`;
@@ -145,13 +152,11 @@ export function stepLabel(name, args) {
 }
 
 // ── 模型调用 ──────────────────────────────────────────────────────────────
-const num = (u, ...keys) => { for (const k of keys) if (Number.isFinite(u?.[k])) return u[k]; return null; };
-
 /** 调一次模型，收齐所有块。错误以 finish(error) 的形式来，这里转成异常。 */
-async function streamOnce(llm, target, { system, messages, tools, maxTokens, effort, signal }) {
+async function streamOnce(llm, target, { sessionId, system, messages, tools, maxTokens, effort, signal }) {
   const blocks = []; let finish = null; let usage = null;
   const clean = messages.map((m) => ({ ...m, content: m.content.map((c) => (c.type === 'text' ? { ...c, text: wellFormed(c.text) } : c)) }));
-  const opts = { provider: target.provider, model: target.model, system: wellFormed(system), messages: clean, maxTokens, temperature: 0.5, signal, ...(tools ? { tools } : {}), ...(effort ? { reasoningEffort: effort } : {}) };
+  const opts = { sessionId, provider: target.provider, model: target.model, system: wellFormed(system), messages: clean, maxTokens, temperature: 0.5, signal, ...(tools ? { tools } : {}), ...(effort ? { reasoningEffort: effort } : {}) };
   for await (const ch of llm.stream(opts)) {
     if (ch?.type === 'block-end' && ch.block) blocks.push(ch.block);
     else if (ch?.type === 'usage') usage = ch.usage;
@@ -159,7 +164,7 @@ async function streamOnce(llm, target, { system, messages, tools, maxTokens, eff
   }
   const kind = finish?.reason?.kind;
   if (kind === 'error' || kind === 'aborted') throw new Error(finish.reason.failure?.message || finish.reason.failure?.code || kind);
-  return { blocks, finish, usage };
+  return { blocks, finish, usage: normalizeUsage(usage, estimateInput(opts), Math.ceil(Buffer.byteLength(JSON.stringify(blocks)) / 2)) };
 }
 
 const parseArgs = (s) => { try { const v = typeof s === 'string' ? JSON.parse(s || '{}') : s; return v && typeof v === 'object' ? v : {}; } catch { return null; } };
@@ -167,17 +172,18 @@ const parseArgs = (s) => { try { const v = typeof s === 'string' ? JSON.parse(s 
 /**
  * 顺着逛一圈。返回 {picks:[{bvid,title,author,mid,seconds,play,note}], route, trail, steps, usage} 或抛异常（调用方退回固定流程）。
  * @param {{direction:string, picks:number, taste:string}} task
- * @param {{llm, target:{provider,model}, effort?:string, client, cfg, seen, log, trailsFile, now}} o
+ * @param {{llm, target:{provider,model}, sessionId?:string, effort?:string, client, cfg, seen, log, trailsFile, now}} o
  */
-export async function explore(task, { llm, target, effort, client, cfg, seen = {}, log = () => {}, trailsFile = TRAILS_FILE, now = Date.now() }) {
+export async function explore(task, { llm, target, sessionId, effort, client, cfg, seen = {}, log = () => {}, trailsFile = TRAILS_FILE, now = Date.now() }) {
+  sessionId ||= 'bili-eyes-surf-' + randomUUID();
   const maxSteps = cfg.surfSteps; const maxOpen = cfg.surfOpenMax;
   const deadline = Date.now() + cfg.surfSeconds * 1000;
-  const inCap = 60_000; const outCap = 6000;
+  const inCap = cfg.surfInputLimit ?? 60000; const outCap = cfg.surfOutputLimit ?? 6000;
   const refs = new Refs();
   const opened = new Map();
   const handlers = makeHandlers(client, refs, { loggedIn: Boolean(client.cookies?.SESSDATA), seen, maxSeconds: cfg.surfMaxSeconds, opened });
   const trail = []; const done = new Set();
-  let inTok = 0; let outTok = 0; let stale = 0; let finished = null;
+  let inTok = 0; let outTok = 0; let cached = 0; let estimated = 0; let stale = 0; let finished = null;
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), cfg.surfSeconds * 1000 + 30_000);
   const messages = [{ role: 'user', content: [{ type: 'text', text: [
@@ -189,13 +195,21 @@ export async function explore(task, { llm, target, effort, client, cfg, seen = {
   ].join('\n') }] }];
   try {
     for (let step = 0; step < maxSteps + 1 && !finished; step += 1) {
-      const over = step >= maxSteps || Date.now() > deadline || inTok > inCap || outTok > outCap || stale >= 3;
+      const over = step >= maxSteps || Date.now() > deadline || stale >= 3 || opened.size >= maxOpen || (stale > 0 && opened.size >= task.picks && step >= 5);
+      if (stale >= 3 && !opened.size) break;
       if (over) {
         messages.push({ role: 'user', content: [{ type: 'text', text: `到上限了，不能再点了。现在只输出 JSON：{"picks":[{"ref":"V编号","note":"…"}],"route":"…"}，挑 ${task.picks} 条，只能挑打开过的：${[...opened.values()].map((o) => o.ref).join('、') || '（还没打开过）'}` }] });
       }
-      const r = await streamOnce(llm, target, { system: SYSTEM, messages, tools: over ? undefined : AGENT_TOOLS, maxTokens: over ? 900 : 700, effort, signal: ctl.signal });
-      inTok += num(r.usage, 'inputTokens', 'input', 'promptTokens', 'input_tokens') ?? Math.round(JSON.stringify(messages).length / 2);
-      outTok += num(r.usage, 'outputTokens', 'output', 'completionTokens', 'output_tokens') ?? 300;
+      const tools = over ? undefined : AGENT_TOOLS;
+      if (inTok + estimateInput({ system: SYSTEM, messages, tools }) > inCap || outTok >= outCap) {
+        if (!opened.size) throw new BudgetError('本圈 Token 预算不足，未再调用模型');
+        break;
+      }
+      const r = await streamOnce(llm, target, { sessionId, system: SYSTEM, messages, tools, maxTokens: Math.min(over ? 900 : 700, outCap - outTok), effort, signal: ctl.signal });
+      inTok += r.usage.input;
+      outTok += r.usage.output;
+      cached += r.usage.cached;
+      estimated += r.usage.estimated;
       const calls = r.blocks.filter((b) => b.type === 'tool-call');
       if (over || !calls.length) {
         const text = r.blocks.filter((b) => b.type === 'text').map((b) => b.text).join('');
@@ -206,6 +220,7 @@ export async function explore(task, { llm, target, effort, client, cfg, seen = {
       messages.push({ role: 'assistant', content: r.blocks, source: { kind: 'model', provider: target.provider, model: target.model, ...(r.finish?.replayState ? { replayState: r.finish.replayState } : {}) } });
       const before = refs.size;
       for (const call of calls) {
+        if (finished) break;
         const args = parseArgs(call.arguments);
         let out;
         if (call.name === 'finish') { finished = args ?? { picks: [] }; out = '好，这圈结束。'; }
@@ -240,7 +255,7 @@ export async function explore(task, { llm, target, effort, client, cfg, seen = {
     for (const o of [...opened.values()].slice(0, task.picks)) picks.push({ ...o, note: '' });
   }
   const route = clip(finished?.route ?? '', 80);
-  const record = { at: now, direction: task.direction, steps: trail, picks: picks.map((p) => ({ ref: p.ref, bvid: p.bvid, title: p.title })), route, tokens: { in: inTok, out: outTok }, model: `${target.provider}/${target.model}` };
+  const record = { at: now, direction: task.direction, steps: trail, picks: picks.map((p) => ({ ref: p.ref, bvid: p.bvid, title: p.title })), route, tokens: { in: inTok, out: outTok, cached, estimated }, model: `${target.provider}/${target.model}` };
   saveTrail(record, trailsFile);
   return { picks, route, trail, opened: opened.size, usage: { in: inTok, out: outTok } };
 }

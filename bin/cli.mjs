@@ -69,6 +69,10 @@ async function runLook(kind) {
   if (opt('to') != null) args.to = Number(opt('to'));
   if (opt('cells') != null) args.cells = Number(opt('cells'));
   if (opt('detail')) args.detail = opt('detail');
+  if (kind === 'look' && opt('board-mode')) {
+    if (!['standard', 'auto', 'text'].includes(opt('board-mode'))) throw new Error('--board-mode 可选 standard、auto、text');
+    args.boardMode = opt('board-mode');
+  }
   const t = Date.now();
   const r = kind === 'zoom' ? await lookZoom(args, { log: (m) => console.error(m) }) : await look(args, { log: (m) => console.error(m) });
   const outDir = opt('out') || '.';
@@ -92,7 +96,7 @@ try {
     const r = await find({ query: positional.join(' '), order: opt('order'), duration: opt('duration'), limit: opt('limit') ? Number(opt('limit')) : undefined });
     console.log(r.text);
   }
-  else { console.log('用法：dsh-bili-eyes login | status [--json] | logout | look <链接> [--from s --to s --detail low|med --out dir] | zoom <链接> --from s --to s [--cells n] | find <关键词> [--order views] [--duration short] [--limit n]'); process.exitCode = 1; }
+  else { console.log('用法：dsh-bili-eyes login | status [--json] | logout | look <链接> [--from s --to s --detail low|med --board-mode standard|auto|text --out dir] | zoom <链接> --from s --to s [--cells n] | find <关键词> [--order views] [--duration short] [--limit n]'); process.exitCode = 1; }
 } catch (e) {
   console.error(`出错：${e.message}`);
   process.exitCode = 1;

@@ -1,0 +1,5 @@
+# Keep the generated browser bundle reproducible across Windows and POSIX.
+ui/*.css text eol=lf
+ui/*.js text eol=lf
+src/client.js text eol=lf linguist-generated=true
+bin/*.mjs text eol=lf

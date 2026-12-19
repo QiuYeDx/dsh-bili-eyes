@@ -1,6 +1,8 @@
 // 配置：$DSH_HOME/bili-eyes.json（没有就用默认值）。登录信息和缓存在 $DSH_HOME/bili-eyes/ 下。
 import fs from 'node:fs';
 import os from 'node:os';
+import { COMMENT_NAMES } from './tool-list.js';
+import { prepareCache } from './cache-dirs.js';
 import path from 'node:path';
 
 export const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
@@ -20,13 +22,24 @@ export const DEFAULTS = Object.freeze({
   maxPerHour: 30,          // 每小时最多新看几个视频（缓存命中不算；放大看另算，上限是它的 2 倍）
   maxFullSeconds: 7200,    // 这个时长以内看完整；更长且没给 from/to：只看开头 longWindowSeconds
   longWindowSeconds: 7200,
-  secondsPerCell: 60,      // 每格大约覆盖多久；视频越长分镜图越多（每张 16 格），直到 maxSheets
-  maxSheets: 4,            // 一次最多几张分镜图（每张约 384 token）
+  secondsPerCell: 60,      // 按每张 16 格估算张数上限，实际按镜头排版
+  boardMode: 'standard',
+  textMaxSheets: 2,
+  maxSheets: 4,            // 一次最多几张分镜图
   timeoutSeconds: 150,     // 分镜的最短超时；长视频会按时长自动放宽（最多 10 分钟），超时就只返回文字信息
+  resultCacheMb: 512,
+  videoQueueMax: 8,
+  dailyTokens: 0,
+  autoSurfDailyTokens: 0,
+  surfInputLimit: 60000,
+  surfOutputLimit: 6000,
+  engineModel: '',
+  tokenRates: '',
   cacheHours: 24,          // 同一视频同一窗口的结果缓存多久
   comments: 5,             // 带几条热评（0 = 不带）
   danmaku: true,           // 带弹幕热词与高能时段
   textBudget: 2600,        // 返回文字的大致字数上限（一张图时；每多一张图再加 1000）
+  commentsTool: COMMENT_NAMES[0],
   useLogin: true,          // 有登录信息时用（AI 字幕、AI 总结、高画质）
   cacheDir: '',            // 分镜缓存目录（空 = dsh-video-storyboard 默认，在 C 盘）
   mediaDir: '',            // 下载的视频放哪（空 = 系统临时目录）
@@ -273,10 +286,18 @@ export function migrateLegacy(user) {
   return u;
 }
 
+// 文件配置在等待模型、门卫、操作间隔后要重新读取；调用者显式传入的独立配置仍按原值使用。
+const sources = new WeakMap();
+export function currentConfig(cfg) {
+  const file = sources.get(cfg);
+  return file ? loadConfig(file) : cfg ?? loadConfig();
+}
+
 export function loadConfig(file = CONFIG_FILE) {
   let user = {};
   try { user = migrateLegacy(JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, ''))); } catch { /* 没有配置文件就用默认 */ }
   const cfg = { ...DEFAULTS };
+  sources.set(cfg, file);
   for (const [k, v] of Object.entries(user)) if (k in DEFAULTS && typeof v === typeof DEFAULTS[k]) cfg[k] = v;
   return cfg;
 }
@@ -285,14 +306,17 @@ export function loadConfig(file = CONFIG_FILE) {
 export const FIELDS = Object.freeze([
   { key: 'maxFullSeconds', group: 'watch', type: 'int', min: 60, max: 36000, scale: 60, unit: '分钟', label: '这个时长以内看完整', hint: '更长的视频没指定 from/to 时只看开头一段' },
   { key: 'longWindowSeconds', group: 'watch', type: 'int', min: 60, max: 36000, scale: 60, unit: '分钟', label: '超长视频看开头多久' },
-  { key: 'secondsPerCell', group: 'watch', type: 'int', min: 10, max: 600, unit: '秒', label: '每格大约覆盖多久', hint: '视频越长分镜图越多（每张 16 格），直到下面的张数上限' },
-  { key: 'maxSheets', group: 'watch', type: 'int', min: 1, max: 8, unit: '张', label: '一次最多几张分镜图', hint: '每张约 384 token' },
+  { key: 'boardMode', group: 'watch', type: 'enum', label: '分镜模式', options: [['standard', '标准'], ['auto', '自动识别文字类标题'], ['text', '文字高清']], hint: '文字高清放大单格、减少采样，适合课件、代码与投屏。单张图片可能消耗更多 Token，视频下载档位不变。' },
+  { key: 'textMaxSheets', group: 'watch', type: 'int', min: 1, max: 8, unit: '张', label: '文字高清最多几张', hint: '同时受分镜图总张数上限约束。需要细看局部时用放大看。' },
+  { key: 'secondsPerCell', group: 'watch', type: 'int', min: 10, max: 600, unit: '秒', label: '每格大约覆盖多久', hint: '按时长估算张数上限，每张按 16 格计算，实际格数由画面变化决定' },
+  { key: 'maxSheets', group: 'watch', type: 'int', min: 1, max: 8, unit: '张', label: '一次最多几张分镜图', hint: '实际张数和图片用量随视频内容和模型而变' },
   { key: 'timeoutSeconds', group: 'watch', type: 'int', min: 30, max: 600, unit: '秒', label: '分镜最短超时', hint: '长视频按时长自动放宽（最多 10 分钟）；超时只给文字' },
   { key: 'textBudget', group: 'watch', type: 'int', min: 500, max: 20000, unit: '字', label: '返回文字的字数上限', hint: '一张图时；每多一张图再加 1000' },
   { key: 'comments', group: 'watch', type: 'int', min: 0, max: 20, unit: '条', label: '带几条热评', hint: '0 = 不带' },
   { key: 'danmaku', group: 'watch', type: 'bool', label: '带弹幕热词和最密集时段' },
   { key: 'videoSource', group: 'watch', type: 'enum', options: [['auto', '插件自己下（失败再用 yt-dlp）'], ['ytdlp', 'yt-dlp（失败再自己下）']], label: '视频从哪下', hint: '插件自己下不需要装 yt-dlp；两种都会在失败时换另一种' },
   { key: 'scanQuality', group: 'watch', type: 'enum', options: [['360', '360P（最快）'], ['480', '480P'], ['720', '720P（要登录）']], label: '整片分镜的清晰度', hint: '一格只有几百像素宽，480P 已经够用；看小字靠放大看（登录后 1080P）' },
+  { key: 'commentsTool', group: 'watch', type: 'enum', label: '读取评论的工具名', options: COMMENT_NAMES.map((name) => [name, name]), hint: '与 dsh-bili-scroll 同装时选 bili_eyes_comments。保存后重启 DSH 生效。用 dsh-qq 的还要重新一键适配并重启桥接。' },
   { key: 'useLogin', group: 'watch', type: 'bool', label: '有登录信息时使用', hint: 'AI 字幕、AI 总结、1080P 放大' },
   ...ASK_ROWS.flatMap((r) => Object.entries(r.cols).map(([col, key]) => ({ key, group: 'ask', type: 'enum', options: ASK_OPTIONS, row: r.row, col, label: askLabel(r, col) }))),
   { key: 'askFriendQQ', group: 'ask', type: 'text', max: 600, multiline: true, pattern: /^[\d\s,，]*$/, patternHint: '只写 QQ 号，用逗号或换行分开', label: '熟人的 QQ', hint: '主人的小号、信得过的群友。表里「熟人」那一列管他们' },
@@ -301,6 +325,14 @@ export const FIELDS = Object.freeze([
   { key: 'askGroups', group: 'ask', type: 'text', max: 1000, multiline: true, pattern: /^(\s*\d{5,12}\s*[:：]\s*(all|brief|friends|owner)\s*([,，\n]|$))*\s*$/, patternHint: '每项写成「群号:预设」', label: '个别群换预设', hint: '这些群不看上面的表，用指定的预设（两行都按它）' },
   { key: 'maxPerHour', group: 'limits', type: 'int', min: 1, max: 1000, unit: '个', label: '每小时最多新看几个视频', hint: '缓存命中不算；放大看的上限是它的 2 倍' },
   { key: 'maxFindPerHour', group: 'limits', type: 'int', min: 1, max: 1000, unit: '次', label: '每小时最多搜几次' },
+  { key: 'videoQueueMax', group: 'limits', type: 'int', min: 1, max: 100, unit: '个', label: '同时接受的分镜任务', hint: '含正在处理的 1 个。相同请求合并，超出上限请稍后再试。' },
+  { key: 'resultCacheMb', group: 'limits', type: 'int', min: 1, max: 102400, unit: 'MB', label: '分镜结果缓存容量', hint: '包含文字和分镜图。先清理过期结果，再按最近使用时间回收。' },
+  { key: 'dailyTokens', group: 'budget', type: 'int', min: 0, max: 1000000000, unit: 'Token', label: '插件每日模型预算', hint: '冲浪和评论引擎合计，含缓存输入。0 表示不限。请求前估算，实际用量可能略超。' },
+  { key: 'autoSurfDailyTokens', group: 'budget', type: 'int', min: 0, max: 1000000000, unit: 'Token', label: '自己逛每日预算', hint: '同时受插件总预算限制，包括手动点「现在逛一次」和互动决策。0 表示不限。' },
+  { key: 'surfInputLimit', group: 'budget', type: 'int', min: 1000, max: 1000000, unit: 'Token', label: '每圈累计输入上限' },
+  { key: 'surfOutputLimit', group: 'budget', type: 'int', min: 100, max: 100000, unit: 'Token', label: '每圈累计输出上限' },
+  { key: 'engineModel', group: 'budget', type: 'text', max: 120, pattern: /^[^\s/]+\/\S+$/, patternHint: '写成 provider/model', label: '评论引擎模型', hint: '守评论区和收件箱分类使用。留空沿用冲浪模型，再回退到 DSH 默认模型。' },
+  { key: 'tokenRates', group: 'budget', type: 'text', max: 4000, multiline: true, label: '每百万 Token 单价（元）', hint: '每行填 provider/model 普通输入 缓存读取 输出，空格分隔。缓存写入按普通输入估算，留空不估价。' },
   { key: 'cacheHours', group: 'limits', type: 'int', min: 0, max: 720, unit: '小时', label: '结果缓存多久', hint: '同一视频同一段再看直接用缓存；0 = 不用缓存' },
   { key: 'mediaMaxMb', group: 'limits', type: 'int', min: 100, max: 102400, unit: 'MB', label: '下载视频的容量上限', hint: '超了先删最旧的' },
   { key: 'cacheDir', group: 'paths', type: 'dir', label: '分镜缓存目录', hint: '留空 = dsh-video-storyboard 的默认位置（系统盘）' },
@@ -388,6 +420,20 @@ export const FIELDS = Object.freeze([
   { key: 'untrustedCwd', group: 'gate', type: 'text', max: 1000, multiline: true, label: '内置门卫：桥接会话的工作目录', hint: '一行一个。会话的工作目录在这些目录下也当桥接会话' },
 ]);
 
+export function parseRates(text = '') {
+  const rates = new Map();
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [name, ...values] = line.trim().split(/\s+/);
+    if (!/^[^/]+\/.+$/.test(name) || rates.has(name) || values.length !== 3 ||
+        !values.every((v) => /^\d+(\.\d+)?$/.test(v) && Number(v) <= 1e9)) {
+      throw new Error('模型单价每行填写一个不重复的 provider/model 和三个非负数字（普通输入、缓存读取、输出）');
+    }
+    rates.set(name, values.map(Number));
+  }
+  return rates;
+}
+
 /** 校验一份完整配置，返回错误列表（空 = 合法）。 */
 export function validateConfig(c, keys = null) {
   const errors = [];
@@ -407,6 +453,7 @@ export function validateConfig(c, keys = null) {
     } else if (f.type === 'text') {
       if (typeof v !== 'string' || v.length > f.max) errors.push(`${f.label}最多 ${f.max} 个字`);
       else if (v && f.pattern && !f.pattern.test(v)) errors.push(`${f.label}：${f.patternHint}`);
+      else if (f.key === 'tokenRates') { try { parseRates(v); } catch (e) { errors.push(e.message); } }
       else if (v && f.regex) { try { new RegExp(v, 'i'); } catch { errors.push(`${f.label}不是合法的正则`); } }
     } else if (typeof v !== 'string' || (v !== '' && !path.isAbsolute(v))) {
       errors.push(`${f.label}要是绝对路径（或留空）`);
@@ -446,6 +493,7 @@ export function saveConfig(patch, file = CONFIG_FILE) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(out, null, 1));
   fs.renameSync(tmp, file);
+  sources.set(next, file);
   return next;
 }
 
@@ -454,6 +502,10 @@ export function saveConfig(patch, file = CONFIG_FILE) {
 const ENV_KEYS = { cacheDir: 'DSH_VIDEO_CACHE_DIR', mediaDir: 'DSH_VIDEO_MEDIA_DIR', mediaMaxMb: 'DSH_VIDEO_MEDIA_MAX_MB', ytdlpPath: 'DSH_YTDLP_PATH', ffmpegPath: 'DSH_FFMPEG_PATH' };
 const ownEnv = new Map();
 export function applyEnv(cfg, env = process.env) {
+  cfg = { ...cfg,
+    cacheDir: cfg.cacheDir && prepareCache(cfg.cacheDir, 'storyboard'),
+    mediaDir: cfg.mediaDir && prepareCache(cfg.mediaDir, 'media'),
+  };
   for (const [k, name] of Object.entries(ENV_KEYS)) {
     if (cfg[k]) { env[name] = String(cfg[k]); ownEnv.set(name, env[name]); }
     else if (ownEnv.has(name) && env[name] === ownEnv.get(name)) { delete env[name]; ownEnv.delete(name); }

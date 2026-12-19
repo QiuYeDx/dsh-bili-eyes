@@ -147,6 +147,7 @@ export class BiliClient {
     const run = async () => {
       const wait = this.lastAt + this.minIntervalMs - Date.now();
       if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      if (method !== 'GET') this.beforeWrite?.();
       this.lastAt = Date.now();
       // Referer 不能带末尾的斜杠：B站风控按字符串核对来源，`https://www.bilibili.com/`
       // 会被当成伪造来源，评论接口照样返回成功，但评论被设成「仅自己可见」（state 17）。
@@ -192,8 +193,11 @@ export class BiliClient {
         headers: { 'user-agent': UA, referer: 'https://www.bilibili.com/', cookie: this.cookieHeader() },
         signal: AbortSignal.timeout(10_000),
       });
+      if (!r.ok) throw new BiliError('登录状态查询失败 HTTP ' + r.status, r.status);
       const j = await r.json();
-      return j.data ?? {};
+      if (j.code === -101) return { ...j.data, isLogin: false };
+      if (j.code || !j.data) throw new BiliError('登录状态查询失败', j.code);
+      return j.data;
     } catch (e) { throw netError(e, url) ?? e; }
   }
 
@@ -249,7 +253,8 @@ export class BiliClient {
   /** 字幕列表（AI 字幕基本都要登录才看得到）。 */
   async subtitles(bvid, cid) {
     const d = await this.signed('https://api.bilibili.com/x/player/wbi/v2', { bvid, cid });
-    return { list: d?.subtitle?.subtitles ?? [], needLogin: d?.need_login_subtitle === true };
+    if (!d || (!Array.isArray(d.subtitle?.subtitles) && !d.need_login_subtitle)) throw new BiliError('字幕列表格式异常');
+    return { list: d.subtitle?.subtitles ?? [], needLogin: d.need_login_subtitle === true };
   }
 
   /** 播放地址（DASH：画面、音轨分开，各档清晰度都列出来）。不登录最高 480P，登录 1080P。 */
@@ -268,7 +273,8 @@ export class BiliClient {
       if (r.ok) j = await r.json();
     } catch (e) { throw netError(e, url) ?? e; }
     if (!r.ok) throw new BiliError(`字幕下载失败 HTTP ${r.status}`, r.status);
-    return (j.body ?? []).map((x) => ({ start: x.from, end: x.to, text: String(x.content ?? '').trim() })).filter((x) => x.text);
+    if (!Array.isArray(j?.body)) throw new BiliError('字幕正文格式异常');
+    return j.body.map((x) => ({ start: x.from, end: x.to, text: String(x.content ?? '').trim() })).filter((x) => x.text);
   }
 
   /**
@@ -355,7 +361,19 @@ export class BiliClient {
 
   // ── 评论 ──────────────────────────────────────────────────────────────
   /** 评论区：sort hot 按热度 / new 按时间。type 1 = 视频。 */
-  async comments(oid, { sort = 'hot', n = 10, type = 1 } = {}) {
+  async comments(oid, { sort = 'hot', n = 10, type = 1, offset } = {}) {
+    // 守评论区显式传空 offset 开始分页。普通浏览仍只读一页。
+    if (offset !== undefined) {
+      const page = await this.signed('https://api.bilibili.com/x/v2/reply/wbi/main', {
+        type, oid, mode: 2, pagination_str: JSON.stringify({ offset }), plat: 1, web_location: 1315875,
+      });
+      const cursor = page?.cursor;
+      const end = cursor?.is_end === true || cursor?.is_end === 1;
+      const next = end ? null : cursor?.pagination_reply?.next_offset;
+      if (!Array.isArray(page?.replies) && !(end && Number(cursor.all_count) === 0)) throw new BiliError('评论列表不完整');
+      if (!end && (!next || typeof next !== 'string' || next === offset)) throw new BiliError('评论分页位置异常');
+      return { list: (page.replies ?? []).map(parseComment), next };
+    }
     const d = await this.request(`https://api.bilibili.com/x/v2/reply/main?type=${type}&oid=${oid}&mode=${sort === 'new' ? 2 : 3}&ps=${Math.min(20, Math.max(n, 1))}`);
     return {
       pinned: (d?.top_replies ?? []).map(parseComment),
@@ -386,13 +404,20 @@ export class BiliClient {
     return { reply: Number(d?.reply) || 0, at: Number(d?.at) || 0, dm };
   }
   /** 回复我的（最新在前）。 */
-  replyFeed() { return this.request('https://api.bilibili.com/x/msgfeed/reply?platform=web&build=0&mobi_app=web'); }
-  /** @ 我的（最新在前）。 */
-  atFeed() { return this.request('https://api.bilibili.com/x/msgfeed/at?platform=web&build=0&mobi_app=web'); }
+  replyFeed(cursor) { return this.messagePage('reply', cursor); }
+  atFeed(cursor) { return this.messagePage('at', cursor); }
+  messagePage(kind, cursor) {
+    const query = new URLSearchParams({ platform: 'web', build: '0', mobi_app: 'web' });
+    if (cursor) {
+      query.set('id', cursor.id);
+      query.set(kind === 'reply' ? 'reply_time' : 'at_time', cursor.time);
+    }
+    return this.request(`https://api.bilibili.com/x/msgfeed/${kind}?${query}`);
+  }
   /** 私信会话列表（含系统通知）。 */
   dmSessions() { return this.request('https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions?session_type=1&group_fold=1&unfollow_fold=0&sort_rule=2&build=0&mobi_app=web'); }
   /** 和某人的最近私信（新的在前）。 */
-  dmMessages(talkerId, n = 20) { return this.request(`https://api.vc.bilibili.com/svr_sync/v1/svr_sync/fetch_session_msgs?talker_id=${Number(talkerId)}&session_type=1&size=${n}&build=0&mobi_app=web`); }
+  dmMessages(talkerId, n = 20, endSeq) { return this.request(`https://api.vc.bilibili.com/svr_sync/v1/svr_sync/fetch_session_msgs?talker_id=${Number(talkerId)}&session_type=1&size=${n}&build=0&mobi_app=web${endSeq ? '&end_seqno=' + encodeURIComponent(endSeq) : ''}`); }
 
   // ── 写操作（都要登录；csrf = cookie 里的 bili_jct）─────────────────────────
   csrf() {

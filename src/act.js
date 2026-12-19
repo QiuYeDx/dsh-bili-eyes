@@ -7,7 +7,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, saveConfig, DEFAULTS, permFor, permKey, permLabel } from './config.js';
+import { DATA_DIR, saveConfig, currentConfig, DEFAULTS, permFor, permKey, permLabel } from './config.js';
 import { clip } from './look.js';
 import { sessionContext, ownerMessages, gateKind } from './gate.js';
 import { uploadedSticker, pauseStickers } from './sticker.js';
@@ -59,7 +59,8 @@ export function loadDrafts(file = DRAFTS_FILE) {
 }
 export function saveDrafts(d, file = DRAFTS_FILE) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const keep = d.list.filter((x) => x.status === 'pending').concat(d.list.filter((x) => x.status !== 'pending').slice(-100));
+  const open = (x) => x.status === 'pending' || x.status === 'sending';
+  const keep = d.list.filter(open).concat(d.list.filter((x) => !open(x)).slice(-100));
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify({ ...d, list: keep }, null, 1));
   fs.renameSync(tmp, file);
@@ -174,7 +175,7 @@ export function judge(messages, draftId, kind = '') {
 // 主人自己开口要她做的：点名了这类操作的词（只用两个字以上的、或不会误会的）
 const OWNER_ASK_MS = 5 * 60_000;
 const ASK_WORDS = {
-  like: ['点赞', '赞'], fav: ['收藏'], unfav: ['取消收藏', '移出收藏'], comment: ['评论', '留言'], reply: ['回复', '回一下', '回他', '回她', '回个'],
+  like: ['点赞', '点个赞', '点一下赞'], fav: ['收藏'], unfav: ['取消收藏', '移出收藏'], comment: ['评论', '留言'], reply: ['回复', '回一下', '回他', '回她', '回个'],
   dm: ['私信'], post: ['动态'], follow: ['关注'], unfollow: ['取关', '取消关注'],
 };
 /** 主人最近的话里，有没有一句是在要她做这类操作。有就返回那句话。 */
@@ -183,8 +184,7 @@ export function ownerAsked(messages, kind) {
   for (const m of [...messages].sort((a, b) => b.at - a.at)) {
     const t = String(m.text ?? '').trim();
     if (!t || t.length > 40 || /[?？]/.test(t)) continue;
-    if (NO_RE.test(undoText(t, kind))) continue;
-    if (/(别|不要|不用|不准|不许|没让|不是让|禁止)/.test(t)) continue;   // 「别乱关注」「不要点赞」
+    if (NO_RE.test(undoText(t, kind)) || /(别|不要|不用|不准|不许|没让|不是让|禁止)/.test(t)) return null;
     if (words.some((w) => t.includes(w))) return t;
   }
   return null;
@@ -261,10 +261,16 @@ export async function favFolderFor(client, cfg) {
  * 收藏（可同时点赞）/ 取消收藏，发完核实：隔 1.5、3、6 秒各查一次这个视频和我的关系。
  * 取消收藏只从当初放进去的那个收藏夹移出；它要是还在别的收藏夹里，B站仍显示已收藏，这时看那个收藏夹里还有没有它。
  */
-async function performFav(client, d, cfg) {
+async function performFav(client, d, cfg, auditFile) {
   const p = d.payload; const aid = Number(p.aid);
   const fav = d.kind === 'fav';
-  if (fav && p.like) { try { await client.likeVideo(aid); } catch (e) { if (e?.code !== 65006) throw e; } }
+  if (fav && p.like) {
+    try {
+      await client.likeVideo(aid);
+      // 后续收藏失败也不能遗漏已经成功的点赞。
+      audit({ kind: 'like', status: 'ok', how: 'fav', target: d.target }, auditFile);
+    } catch (e) { if (e?.code !== 65006) throw e; }
+  }
   const folder = fav || !p.folderId ? await favFolderFor(client, cfg) : { id: Number(p.folderId), title: p.folder || '收藏夹' };
   if (fav) await client.favVideo(aid, folder.id); else await client.unfavVideo(aid, folder.id);
   let rel = null; let ok = false;
@@ -287,14 +293,14 @@ async function performFav(client, d, cfg) {
 }
 
 /** 真正发请求。返回 {rpid?, info, state?, hidden?}。 */
-async function perform(client, d, cfg) {
+async function perform(client, d, cfg, auditFile) {
   const p = d.payload;
   if (d.kind === 'like') {
     try { await client.likeVideo(p.aid); }
     catch (e) { if (e?.code !== 65006) throw e; }   // 65006 = 已经赞过
     return { info: '点赞好了' };
   }
-  if (d.kind === 'fav' || d.kind === 'unfav') return performFav(client, d, cfg);
+  if (d.kind === 'fav' || d.kind === 'unfav') return performFav(client, d, cfg, auditFile);
   if (d.kind === 'comment' || d.kind === 'reply') {
     // 表情包：真正发的时候才传图（传过的用记下的地址）；传不上就只发文字
     let pictures = null; let stickerNote = '';
@@ -317,6 +323,60 @@ async function perform(client, d, cfg) {
   throw new ActError(`不认识的操作 ${d.kind}`);
 }
 
+// 不在等待 DSH 审批卡片时持锁。进入提交阶段后，后台、工具和设置页共用同一队列。
+// 预览服务器和 DSH 可能在不同进程中共享数据目录，用独占文件阻止同时提交。
+const queues = new Map();
+async function serialized(file, fn) {
+  const key = path.resolve(file);
+  const previous = queues.get(key) ?? Promise.resolve();
+  const job = previous.then(async () => {
+    fs.mkdirSync(path.dirname(key), { recursive: true });
+    const lock = key + '.lock';
+    try { fs.writeFileSync(lock, String(process.pid), { flag: 'wx' }); }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      return { status: 'refused', text: '其他进程正在写入，暂不执行。若进程已异常退出，请先核实 B站记录和 drafts.json.lock。' };
+    }
+    try { return await fn(); }
+    finally { fs.unlinkSync(lock); }
+  });
+  const tail = job.catch(() => {});
+  queues.set(key, tail);
+  try { return await job; }
+  finally { if (queues.get(key) === tail) queues.delete(key); }
+}
+
+function pauseReason(cfg, drafts, kind, now) {
+  if (cfg.writePaused) return '主人在设置页按了「全部停下」';
+  if (drafts.pausedUntil > now) return `${drafts.pauseReason || '刚才被 B站风控拦过'}，写操作暂停到 ${new Date(drafts.pausedUntil).toLocaleTimeString()}`;
+  if (FOLLOW.has(kind) && drafts.followPausedUntil > now) return `${drafts.followPauseReason || '关注被 B站拦过'}，关注暂停到 ${new Date(drafts.followPausedUntil).toLocaleString()}`;
+  return '';
+}
+
+// 草稿只保存可序列化数据。评论引擎的计数规则由来源重建，以最终发送时的配置为准。
+function limitReason(req, cfg, entries, now) {
+  const { kind, payload, target } = req;
+  if (req.quota) {
+    const count = req.quota.count(entries, now);
+    if (count >= req.quota.max) return `今天的「${req.quota.label}」额度用完了（${count}/${req.quota.max}）`;
+  }
+  if (kind === 'fav' && payload?.like && (todayCounts(entries, now).like ?? 0) >= cfg.likePerDay) return '今天的「点赞」额度用完了，不能同时点赞并收藏';
+  const engine = kind === 'reply' && target?.engine;
+  const sent = entries.filter((e) => SENT.has(e.status) && e.kind === kind);
+  const quota = engine && !cfg.engQuotaShared ? cfg.engPerDay
+    : FOLLOW.has(kind) ? Math.min(FOLLOW_HARD_CAP, cfg.followPerDay) : cfg[QUOTA_KEY[kind]];
+  const used = todayCounts(engine && !cfg.engQuotaShared ? sent.filter((e) => e.target?.engine) : sent, now)[kind] ?? 0;
+  if (used >= quota) return `今天的「${engine && !cfg.engQuotaShared ? '评论引擎回复' : KIND_TEXT[kind]}」额度用完了（${used}/${quota}）`;
+  if (kind === 'comment' && sent.some((e) => String(e.target?.oid) === String(payload.oid))) return '这个视频下面我已经评论过了（同一个视频只发一条顶层评论）';
+  if (kind === 'reply') {
+    const max = req.maxPerParent ?? (engine ? cfg.engRounds : 2);
+    const field = engine ? 'root' : 'parent';
+    if (sent.filter((e) => String(e.target?.[field]) === String(payload[field])).length >= max) return `这条评论我已经回过${max === 2 ? '两' : ' ' + max + ' '}次了`;
+    if (engine && sent.filter((e) => e.target?.engine && String(e.target.oid) === String(payload.oid) && now - e.at < 3600_000).length >= cfg.engPerVideoHour) return '这个视频本小时的引擎回复额度用完了';
+  }
+  return '';
+}
+
 /**
  * 写操作的入口。
  * @param {object} req {kind, payload, preview, target, audience}：payload 是发请求要的参数，preview 是给人看的一句话，target 记进审计。
@@ -326,7 +386,10 @@ async function perform(client, d, cfg) {
  * @param {object} o {cfg, client, sessionId, via:'tool'|'ui', draftsFile, auditFile, now}
  * @returns {Promise<{status:'sent'|'draft'|'refused'|'failed', text:string, draft?:object}>}
  */
-export async function request(req, { cfg, client, sessionId = '', session = null, approve = null, via = 'tool', draftsFile = DRAFTS_FILE, auditFile = ACTIONS_FILE, now = Date.now(), gateOpts } = {}) {
+export async function request(req, options = {}) {
+  const { client, sessionId = '', session = null, approve = null, via = 'tool', draftsFile = DRAFTS_FILE, auditFile = ACTIONS_FILE, gateOpts } = options;
+  let cfg = currentConfig(options.cfg);
+  let now = options.now ?? Date.now();
   const { kind } = req;
   const audience = [].concat(req.audience ?? 'out');
   const perm = permFor(cfg, kind, audience);
@@ -335,52 +398,62 @@ export async function request(req, { cfg, client, sessionId = '', session = null
   const refuse = (why) => { audit({ kind, status: 'refused', target: req.target, text: req.payload?.text, error: why }, auditFile); return { status: 'refused', text: `${NOT_DONE[kind]}：${why}` }; };
   // 主人定的规矩：直接说清楚，免得她起草、去问主人、或者换个说法再试
   if (mode === 'off') return refuse(`权限表里「${perm.label}」是关着的（设置页 → 互动 → 设置）。这是主人定的：不用起草，也不用问主人，别换个说法再试；主人问起就照实说这一格关着。`);
-  if (cfg.writePaused) return refuse('主人在设置页按了「全部停下」');
-  const drafts = loadDrafts(draftsFile);
-  if (drafts.pausedUntil > now) return refuse(`${drafts.pauseReason || '刚才被 B站风控拦过'}，写操作暂停到 ${new Date(drafts.pausedUntil).toLocaleTimeString()}`);
-  if (FOLLOW.has(kind) && drafts.followPausedUntil > now) return refuse(`${drafts.followPauseReason || '关注被 B站拦过'}，关注暂停到 ${new Date(drafts.followPausedUntil).toLocaleString()}`);
-
-  const entries = readAudit(2000, auditFile);
-  if (kind === 'unfollow' && !req.own) return refuse('只能取关她自己关注的人（号上原来就有的关注不能动）');
-  if (kind === 'unfav' && !req.own) return refuse('只能取消她自己收藏的视频（账号里原来就有的收藏不能动）');
-  const quota = req.quota ? req.quota.max : FOLLOW.has(kind) ? Math.min(FOLLOW_HARD_CAP, cfg[QUOTA_KEY[kind]]) : cfg[QUOTA_KEY[kind]];
-  const used = req.quota ? req.quota.count(entries, now) : (todayCounts(entries, now)[kind] ?? 0);
-  if (used >= quota) return refuse(`今天的「${req.quota?.label ?? KIND_TEXT[kind]}」额度用完了（${used}/${quota}）`);
-  if (kind === 'comment' && entries.some((e) => e.kind === 'comment' && SENT.has(e.status) && e.target?.oid === String(req.payload.oid))) return refuse('这个视频下面我已经评论过了（同一个视频只发一条顶层评论）');
-  const perParent = req.maxPerParent ?? 2;
-  if (kind === 'reply' && entries.filter((e) => e.kind === 'reply' && SENT.has(e.status) && e.target?.parent === String(req.payload.parent)).length >= perParent) return refuse(`这条评论我已经回过${perParent === 2 ? '两' : ` ${perParent} `}次了`);
-  const pendingSame = drafts.list.find((x) => x.status === 'pending' && x.kind === kind && JSON.stringify(x.payload) === JSON.stringify(req.payload));
-  if (pendingSame) return { status: 'draft', draft: pendingSame, text: `这条已经起草过了（#${pendingSame.id}），还在等主人同意。` };
+  const check = (drafts, entries) => {
+    if (kind === 'unfollow' && !req.own) return '只能取关她自己关注的人（号上原来就有的关注不能动）';
+    if (kind === 'unfav' && !req.own) return '只能取消她自己收藏的视频（账号里原来就有的收藏不能动）';
+    return pauseReason(cfg, drafts, kind, now) || limitReason(req, cfg, entries, now);
+  };
+  const initial = check(loadDrafts(draftsFile), readAudit(2000, auditFile));
+  if (initial) return refuse(initial);
 
   // 后台「自己逛」没有会话：开没开、开到哪一档是主人在设置里定的，按可信算
   const ctx = via === 'background' ? { trusted: true, label: '自己逛（后台）', gate: 'background' } : await sessionContext(cfg, session ? { sessionId, session } : sessionId, gateOpts);
   // 关注「直接发」只对她最近真看过的 UP 主：就算会话可信，这一轮也可能是逛的时候被评论带偏的
   const own = audience.length === 1 && audience[0] === 'own';
   const autoOk = mode === 'auto' && (kind !== 'follow' || req.watched || own || via === 'ui');
-  if (autoOk && (ctx.trusted || via === 'ui')) {
-    return send({ kind, payload: req.payload, preview: req.preview, target: req.target, gapSeconds: req.gapSeconds }, { cfg, client, entries, now, auditFile, draftsFile, how: via === 'ui' ? 'ui' : 'auto' });
-  }
-  // 主人刚刚自己要她做这件事（「在 b站关注我一下」「帮我点个赞」）：这句话本身就是同意，不用再问一遍。
-  // 只认门卫给的主人原话（群友说的不算），5 分钟内、不是问句、没有否定、点名了这类操作。
-  if (ctx.gate !== 'builtin' && ctx.gate !== 'background' && via === 'tool') {
+  let how = autoOk && (ctx.trusted || via === 'ui') ? (via === 'ui' ? 'ui' : 'auto') : '';
+  let asked;
+  if (!how && ctx.gate !== 'builtin' && via === 'tool') {
     const recent = await ownerMessages(cfg, session ? { sessionId, session } : sessionId, now - OWNER_ASK_MS, gateOpts);
-    const asked = recent && ownerAsked(recent, kind);
-    if (asked) return send({ kind, payload: req.payload, preview: req.preview, target: { ...req.target, asked: clip(asked, 40) } }, { cfg, client, entries, now, auditFile, draftsFile, how: 'owner-asked' });
+    asked = recent && ownerAsked(recent, kind);
+    if (asked) how = 'owner-asked';
   }
-  // 内置门卫 + 可信会话：直接在 DSH 里弹审批卡片（同一轮里等主人点）
-  if (ctx.gate === 'builtin' && ctx.trusted && approve) {
+  if (!how && ctx.gate === 'builtin' && ctx.trusted && approve) {
     const outcome = await approve(`B站${KIND_TEXT[kind]}：${clip(req.preview, 120)}`);
-    if (outcome === 'allowed-once') return send({ kind, payload: req.payload, preview: req.preview, target: req.target }, { cfg, client, entries, now, auditFile, draftsFile, how: 'card' });
+    if (outcome === 'allowed-once') how = 'card';
     if (outcome === 'rejected') {
       audit({ kind, status: 'rejected', target: req.target, text: req.payload?.text, how: 'card' }, auditFile);
       return { status: 'refused', text: `主人在审批卡片上点了拒绝，${NOT_DONE[kind]}。别换个说法再试。` };
     }
     // 'cancelled' / 'unavailable'（没有窗口能弹卡片）：「先问主人」照常起草
   }
-  // 「主人开口才做」：主人没开口、也没当场点允许，就不做，也不起草
-  if (mode === 'asked') return refuse(`「${perm.label}」是「主人开口才做」，这次不是主人开口要的，所以不做。不用起草，也不用问主人，别换个说法再试。`);
+  return serialized(draftsFile, () => {
+    if (options.signal?.aborted) return { status: 'refused', cancelled: true, text: '本轮已取消' };
+    cfg = currentConfig(cfg);
+    now = options.now ?? Date.now();
+    const latest = permFor(cfg, kind, audience);
+    if (latest.mode !== perm.mode || latest.key !== perm.key) return refuse('审批期间权限变了，请重新发起');
+    const drafts = loadDrafts(draftsFile);
+    const entries = readAudit(2000, auditFile);
+    const reason = check(drafts, entries);
+    if (reason) return refuse(reason);
+    for (const x of drafts.list) {
+      if (x.status === 'pending' && now - x.createdAt > cfg.draftMinutes * 60_000) x.status = 'expired';
+    }
+    const pendingSame = drafts.list.find((x) => x.status === 'pending' && x.kind === kind && JSON.stringify(x.payload) === JSON.stringify(req.payload));
+    if (pendingSame) return { status: 'draft', draft: pendingSame, text: `这条已经起草过了（#${pendingSame.id}），还在等主人同意。` };
+    if (how) {
+      const target = asked ? { ...req.target, asked: clip(asked, 40) } : req.target;
+      return send({ ...req, target }, { cfg, client, now, auditFile, draftsFile, how });
+    }
+    if (mode === 'asked') return refuse(`「${perm.label}」是「主人开口才做」，这次不是主人开口要的，所以不做。不用起草，也不用问主人，别换个说法再试。`);
+    return createDraft({ req, drafts, kind, audience, perm, mode, now, sessionId, ctx, draftsFile, auditFile, client });
+  });
+}
+
+function createDraft({ req, drafts, kind, audience, perm, mode, now, sessionId, ctx, draftsFile, auditFile, client }) {
   // 起草
-  const draft = { id: drafts.next, kind, payload: req.payload, preview: req.preview, target: req.target, audience, modeKey: perm.key, createdAt: now, sessionId: String(sessionId), where: ctx.label, status: 'pending', ...(req.gapSeconds ? { gapSeconds: req.gapSeconds } : {}) };
+  const draft = { id: drafts.next, account: String(client?.cookies?.DedeUserID ?? ''), kind, payload: req.payload, preview: req.preview, target: req.target, audience, modeKey: perm.key, createdAt: now, sessionId: String(sessionId), where: ctx.label, status: 'pending', ...(req.gapSeconds ? { gapSeconds: req.gapSeconds } : {}) };
   drafts.next += 1;
   drafts.list.push(draft);
   saveDrafts(drafts, draftsFile);
@@ -392,8 +465,12 @@ export async function request(req, { cfg, client, sessionId = '', session = null
   return { status: 'draft', draft, text: `还没${KIND_TEXT[kind]}，先起草了 #${draft.id}：${clip(req.preview, 80)}。${why}${how}` };
 }
 
-/** 发出（不再检查档位和可信，只检查间隔和风控）。 */
-async function send(d, { cfg, client, entries = readAudit(2000), now = Date.now(), auditFile = ACTIONS_FILE, draftsFile = DRAFTS_FILE, how = 'auto', draftId = null }) {
+/** 所有发送都在写锁中；包括设置页直接取关和取消收藏。 */
+async function send(d, { cfg, client, now = Date.now(), auditFile = ACTIONS_FILE, draftsFile = DRAFTS_FILE, how = 'auto', draftId = null, claim }) {
+  cfg = currentConfig(cfg);
+  const entries = readAudit(2000, auditFile);
+  const paused = pauseReason(cfg, loadDrafts(draftsFile), d.kind, now);
+  if (paused) return { status: 'refused', text: paused };
   const gap = LIGHT.has(d.kind) || (FOLLOW.has(d.kind) && how === 'ui') ? 5 : (d.gapSeconds ?? cfg.writeGapSeconds);
   const last = entries.find((e) => e.status === 'ok' && (LIGHT.has(d.kind) || !LIGHT.has(e.kind)));
   // 关注之间另有 10 分钟间隔；主人在设置页手动取关不受它限制
@@ -403,8 +480,9 @@ async function send(d, { cfg, client, entries = readAudit(2000), now = Date.now(
   if (wait > 0) {
     return { status: 'refused', wait, text: `${NOT_DONE[d.kind]}：离上一次${waitFor(lastFollow, FOLLOW_GAP_S) ? '关注' : '写操作'}太近，${wait} 秒后再试${draftId ? `（草稿 #${draftId} 还留着）` : ''}` };
   }
+  claim?.();
   try {
-    const r = await perform(client, d, cfg);
+    const r = await perform(client, d, cfg, auditFile);
     if (r.unconfirmed) {
       audit({ kind: d.kind, status: 'unconfirmed', how, draft: draftId, target: d.target, state: r.state }, auditFile);
       if (FOLLOW.has(d.kind)) pauseFollow(draftsFile, now + 24 * 3600_000, `上一次${KIND_TEXT[d.kind]}没核实到`);
@@ -466,7 +544,10 @@ export function ownFavs(entries) {
 }
 
 /** 设置页：主人直接取消她收藏的某个视频（不看档位，只看是不是她收藏的）。 */
-export async function ownerUnfav(aid, { cfg, client, auditFile = ACTIONS_FILE, draftsFile = DRAFTS_FILE, now = Date.now() } = {}) {
+export function ownerUnfav(aid, options = {}) {
+  return serialized(options.draftsFile ?? DRAFTS_FILE, () => unfavLocked(aid, options));
+}
+async function unfavLocked(aid, { cfg, client, auditFile = ACTIONS_FILE, draftsFile = DRAFTS_FILE, now = Date.now() } = {}) {
   const f = ownFavs(readAudit(2000, auditFile)).find((x) => x.aid === Number(aid));
   if (!f) throw new ActError('这个视频不是她收藏的');
   return send({ kind: 'unfav', payload: { aid: f.aid, folderId: f.folderId, folder: f.folder }, preview: `取消收藏《${clip(f.title, 30)}》`, target: { oid: String(f.aid), bvid: f.bvid, title: f.title, why: '主人在设置页取消' } }, { cfg, client, now, auditFile, draftsFile, how: 'ui' });
@@ -488,14 +569,28 @@ export function ownFollows(entries) {
  * 处理一条草稿。decision：'send' 发出 / 'drop' 丢掉。
  * via='tool' 时，发出前要门卫确认主人在草稿之后表过态（judge）；via='ui' 时直接按 decision 执行。
  */
-export async function confirm(draftId, decision, { cfg, client, sessionId = '', via = 'tool', draftsFile = DRAFTS_FILE, auditFile = ACTIONS_FILE, now = Date.now(), gateOpts } = {}) {
+export function confirm(draftId, decision, options = {}) {
+  return serialized(options.draftsFile ?? DRAFTS_FILE, () => confirmLocked(draftId, decision, options));
+}
+
+async function confirmLocked(draftId, decision, options) {
+  const { client, sessionId = '', via = 'tool', draftsFile = DRAFTS_FILE, auditFile = ACTIONS_FILE, gateOpts } = options;
+  let cfg = currentConfig(options.cfg);
+  let now = options.now ?? Date.now();
   const drafts = loadDrafts(draftsFile);
   const d = drafts.list.find((x) => x.id === Number(draftId));
   if (!d) return { status: 'refused', text: `没有草稿 #${draftId}` };
-  if (d.status !== 'pending') return { status: 'refused', text: `草稿 #${d.id} 已经${{ sent: '发出了', rejected: '丢掉了', expired: '过期了', failed: '发失败了' }[d.status] ?? '处理过了'}` };
-  const finish = (status, result) => { d.status = status; d.result = result; d.doneAt = now; saveDrafts(drafts, draftsFile); };
+  if (d.status !== 'pending') return { status: 'refused', text: `草稿 #${d.id} 已经${{ sending: '进入发送流程，请先核实 B站记录', sent: '发出了', rejected: '丢掉了', expired: '过期了', failed: '发失败了' }[d.status] ?? '处理过了'}` };
+  // send 可能刚写入风控暂停，不能用等待前的整份文件覆盖它。
+  const finish = (status, result) => {
+    const latest = loadDrafts(draftsFile);
+    const item = latest.list.find((x) => x.id === d.id);
+    if (!item) throw new ActError('找不到原草稿，请核实 B站记录');
+    Object.assign(item, { status, result, doneAt: now });
+    saveDrafts(latest, draftsFile);
+  };
   if (now - d.createdAt > cfg.draftMinutes * 60_000) { finish('expired', ''); return { status: 'refused', text: `草稿 #${d.id} 过期了（超过 ${cfg.draftMinutes} 分钟），要发就重新起草` }; }
-  if (decision === 'drop') {
+  if (decision === 'drop' && via === 'ui') {
     finish('rejected', via);
     audit({ kind: d.kind, status: 'rejected', draft: d.id, target: d.target, text: d.payload?.text, how: via }, auditFile);
     return { status: 'refused', text: `草稿 #${d.id} 丢掉了` };
@@ -520,19 +615,45 @@ export async function confirm(draftId, decision, { cfg, client, sessionId = '', 
       return { status: 'refused', text: `主人说不要，草稿 #${d.id} 丢掉了，没${KIND_TEXT[d.kind]}。` };
     }
     if (verdict !== 'yes') {
-      const said = msgs.filter((m) => m.text.trim()).slice(-2).map((m) => `「${clip(m.text, 30)}」`).join('、');
-      return { status: 'refused', text: `还没看到主人表态（草稿 #${d.id} 之后${said ? `主人说的是：${said}，看不出是同意还是不同意` : '主人还没说话'}）。先等主人回话，或者再用自己的话问一句；${d.id === newest ? '' : `有好几条草稿时让主人带上编号（比如「#${d.id} 可以」）；`}别跟主人说只认某个词，主人说${yesExamples(d.kind)}都算。` };
+      // 不能把门卫从主人私聊取得的消息带回群聊。
+      return { status: 'refused', text: `还没看到主人表态（草稿 #${d.id}）。先等主人回话，或者再用自己的话问一句；${d.id === newest ? '' : `有好几条草稿时让主人带上编号（比如「#${d.id} 可以」）；`}别跟主人说只认某个词，主人说${yesExamples(d.kind)}都算。` };
     }
+    if (decision === 'drop') return { status: 'refused', text: '没有收到主人拒绝这份草稿的指令，已保留。' };
     how = 'owner';
   }
-  const r = await send(d, { cfg, client, now, auditFile, draftsFile, how, draftId: d.id });
+  cfg = currentConfig(cfg);
+  now = options.now ?? Date.now();
+  if (now - d.createdAt > cfg.draftMinutes * 60_000) {
+    finish('expired', '');
+    return { status: 'refused', text: '草稿已过期，请重新起草' };
+  }
+  const account = String(client?.cookies?.DedeUserID ?? '');
+  if (account !== (d.account ?? '')) return { status: 'refused', text: '草稿的账号不匹配或旧草稿缺少账号信息，请丢掉后重新起草' };
+  if (d.kind === 'dm' && Number(d.payload.to) !== Number(cfg.ownerMid)) return { status: 'refused', text: '主人 UID 已更改，请重新起草' };
+  const current = permFor(cfg, d.kind, d.audience ?? 'out');
+  if (current.mode === 'off' || current.mode === 'asked') return { status: 'refused', text: '当前权限不允许发送这条草稿' };
+  const entries = readAudit(2000, auditFile);
+  if (d.kind === 'unfollow' && !ownFollows(entries).some((f) => f.mid === Number(d.payload.mid))) return { status: 'refused', text: '无法核实这份草稿的关注记录，请重新核实' };
+  const reason = limitReason(d, cfg, entries, now);
+  if (reason) return { status: 'refused', text: reason };
+  if (d.target?.engine) d.gapSeconds = cfg.engGapSeconds;
+  let r;
+  try {
+    r = await send(d, { cfg, client, now, auditFile, draftsFile, how, draftId: d.id, claim: () => finish('sending', '发送中，若进程中断请先核实 B站记录') });
+  } catch (e) {
+    if (e instanceof ActError) finish('failed', e.message);
+    throw e;
+  }
   if (r.status === 'sent' || r.status === 'hidden') finish('sent', r.rpid ?? '');
   else if (r.status === 'failed') finish('failed', r.text);
   return r;
 }
 
 /** 设置页：主人直接取关她关注的某个人（不看档位，只看是不是她关注的）。 */
-export async function ownerUnfollow(mid, { cfg, client, auditFile = ACTIONS_FILE, draftsFile = DRAFTS_FILE, now = Date.now() } = {}) {
+export function ownerUnfollow(mid, options = {}) {
+  return serialized(options.draftsFile ?? DRAFTS_FILE, () => unfollowLocked(mid, options));
+}
+async function unfollowLocked(mid, { cfg, client, auditFile = ACTIONS_FILE, draftsFile = DRAFTS_FILE, now = Date.now() } = {}) {
   const f = ownFollows(readAudit(2000, auditFile)).find((x) => x.mid === Number(mid));
   if (!f) throw new ActError('这个人不是她关注的');
   return send({ kind: 'unfollow', payload: { mid: f.mid }, preview: `取关「${f.name}」`, target: { mid: String(f.mid), name: f.name, why: '主人在设置页取关' } }, { cfg, client, now, auditFile, draftsFile, how: 'ui' });
@@ -550,7 +671,15 @@ export async function recheckFollows({ client, auditFile = ACTIONS_FILE } = {}) 
 }
 
 /** 设置页：删掉一条自己发的评论（审计里那条 ok 的记录）。 */
-export async function deleteSent(auditId, { client, auditFile = ACTIONS_FILE } = {}) {
+export function deleteSent(auditId, options = {}) {
+  return serialized(options.draftsFile ?? DRAFTS_FILE, () => deleteLocked(auditId, options)).then((result) => {
+    if (result.status === 'refused') throw new ActError(result.text);
+    return result;
+  });
+}
+async function deleteLocked(auditId, { cfg, client, auditFile = ACTIONS_FILE, draftsFile = DRAFTS_FILE }) {
+  const paused = pauseReason(currentConfig(cfg), loadDrafts(draftsFile), 'delete', Date.now());
+  if (paused) throw new ActError(paused);
   const e = readAudit(2000, auditFile).find((x) => x.id === auditId && SENT.has(x.status));
   if (!e) throw new ActError('找不到这条记录');
   if (!(e.kind === 'comment' || e.kind === 'reply') || !e.rpid) throw new ActError('只有评论和回复能在这里删');

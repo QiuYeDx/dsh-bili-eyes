@@ -20,6 +20,8 @@ dsh-bili-eyes 是一个 DeepSeek Harness（DSH）插件。给她一个 B站链�
 
 **看视频**
 
+- **与 dsh-bili-scroll 同装**：在「设置 → 看视频」将读取评论的工具名改为 `bili_eyes_comments`，保存并重启 DSH。已接入 QQ 的用户请同步更新白名单。详见[同装说明](docs/guide/安装与上手.md#与-dsh-bili-scroll-同时安装)。
+- **文字高清**：课件、录屏和代码可以用大格分镜。默认保持标准模式，单次体验在「看视频 → 试看 → 本次分镜」。见[分镜模式](docs/guide/设置页.md#分镜模式)。
 - **分镜图 + 台词**：按剪辑节奏分格，每格带时间和台词（B站 AI 字幕或语音识别）；长视频分成多张图。分镜来自 [dsh-video-storyboard](https://github.com/SAOS-3624/dsh-video-storyboard)。
 - **B站上下文**：标题、UP、播放与点赞、标签、简介、B站 AI 总结、热评、弹幕高频词和最密集的时段。
 - **放大看**：对某几秒取高清帧，格子更少、每格更大。
@@ -36,6 +38,15 @@ dsh-bili-eyes 是一个 DeepSeek Harness（DSH）插件。给她一个 B站链�
 - **权限表**：按「对谁」（自己人 / 主人评论区里的别人 / 外面的人）分开定档，每格可选关、主人开口才做、先问主人、直接做；额度、间隔、正文检查都写在代码里。
 - **收件箱和守评论区**：别人回复、@ 她，或者主人投稿下有新评论时，交给她或插件处理。
 - **表情**：评论里用 B站自带的表情，顶层评论还能带一张你上传的表情包。
+
+**任务与费用管理**
+
+- 在[任务中心](docs/guide/设置页.md#任务中心)查看收件箱、守评论区、自己逛和分镜队列，分别暂停调度、恢复或取消本轮。
+- 在「用量与费用」按来源、模型或日期查看明细和趋势。点右上角「查找设置」可以直接跳到对应设置组。
+
+- 查看今天、近 7 天和近 30 天的模型调用与 Token 用量，填写单价后可查看估算费用。
+- 设置每日总预算、自己逛的子预算和单圈上限，评论引擎可单独指定模型。见[模型预算](docs/guide/配置项.md#模型预算)。
+- 同一视频的相同分镜任务会合并，可以在设置页查看和取消。结果缓存按保留时间和容量自动回收。
 
 **接 QQ 机器人**
 
@@ -103,7 +114,7 @@ dsh plugin --profile desktop add dsh-bili-eyes
 
 ## 致谢
 
-- [SAOS-3624/dsh-video-storyboard](https://github.com/SAOS-3624/dsh-video-storyboard)（MIT）：分镜、台词对齐、转写生命周期。
+- [SAOS-3624/dsh-video-storyboard](https://github.com/SAOS-3624/dsh-video-storyboard)（0.9.0，Apache-2.0）：分镜、台词对齐、转写生命周期。
 - [SocialSisterYi/bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect)：B站接口与 WBI 签名文档。
 - [c1overzz/dsh-bili-scroll](https://github.com/c1overzz/dsh-bili-scroll)、[Yuuyuko-uu/dsh-bili-subagent](https://github.com/Yuuyuko-uu/dsh-bili-subagent)（MIT）：冲浪与互动参考了它们内置的 [bilibili-mcp](https://github.com/adoresever/bilibili-mcp) 的接口用法和收件箱的记账方式（用 JS 重写，没有照搬代码）。
 

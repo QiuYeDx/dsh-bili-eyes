@@ -81,6 +81,6 @@ dsh-qq 是独立进程的 QQ 桥接（NapCat / SnowLuma 之类的 OneBot + 控�
 
 ## 其他桥接
 
-- **工具白名单**：从 `dsh-bili-eyes/tool-list` 导入 `READ_TOOLS`、`WRITE_TOOLS`，按全名加进桥接的白名单。见 [工具](工具.md#给其他插件和桥接用)。
+- **工具白名单**：从 `dsh-bili-eyes/tool-list` 导入 `readToolsFor`、`PRIVATE_TOOLS`、`WRITE_TOOLS`，按全名配置。`readToolsFor(cfg)` 根据配置返回只读工具名。切换评论工具名后，重新一键适配并重启桥接。`PRIVATE_TOOLS` 仅供主人私聊使用。见 [工具](工具.md#给其他插件和桥接用)。
 - **门卫**：在桥接自己的 `apply` 里 `ctx.set('biliEyesGate', {...})` 提供门卫服务，插件就知道哪个会话是主人、主人说过什么，也能把收件箱、推荐、待同意的草稿转达出去。实现了 `recentMessages` 的门卫，「谁叫的」就能在群里分人。完整协议见 [门卫协议](../门卫协议.md)。
 - 不提供门卫也能用：插件退回内置门卫，桥接会话只能起草，在设置页同意。

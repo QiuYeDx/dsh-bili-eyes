@@ -3,14 +3,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { ALL_TOOLS } from '../src/tool-list.js';
 import { toolSpecs } from '../src/index.js';
 
 const hostPath = process.env.DSH_TOOLS_PATH;
 const host = hostPath && existsSync(hostPath) ? await import(pathToFileURL(hostPath).href) : null;
 
-test('宿主 defineTool 接受全部 12 个工具', { skip: !host && '没有设置 DSH_TOOLS_PATH' }, () => {
+test('宿主 defineTool 接受完整工具清单', { skip: !host && '没有设置 DSH_TOOLS_PATH' }, () => {
   const specs = Object.values(toolSpecs());
-  assert.equal(specs.length, 12);
+  assert.deepEqual(specs.map((s) => s.name).sort(), [...ALL_TOOLS].sort());
   for (const spec of specs) {
     const tool = host.defineTool({ ...spec, execute: async () => ({ text: '', images: [] }) });
     assert.equal(tool.name, spec.name);

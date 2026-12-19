@@ -6,9 +6,11 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import { cachePath, prepareCache } from './cache-dirs.js';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { probeCached } from './video-info.js';
 import { DEFAULT_FFMPEG, DEFAULT_FFPROBE } from 'dsh-video-storyboard/probe';
 import { UA } from './bili-api.js';
 import { localBin } from './ffmpeg-fetch.js';
@@ -35,7 +37,9 @@ export function mediaBins(cfg) {
 
 /** 从 DASH 画面轨里挑一条：短边不超过 maxShort 的最清楚的；同档按编码排。都超了就取最小的。 */
 export function pickVideo(tracks, maxShort) {
-  const list = tracks.filter((t) => t.baseUrl || t.base_url);
+  if (!Array.isArray(tracks)) throw new Error('DASH 画面轨列表格式异常');
+  const list = tracks.filter((t) => urlsOf(t).length);
+  if (tracks.length && !list.length) throw new Error('画面轨缺少可用下载地址', { cause: 'missing-video-url' });
   const fit = list.filter((t) => shortSide(t) <= maxShort);
   const pool = fit.length ? fit : list.filter((t) => shortSide(t) === Math.min(...list.map(shortSide)));
   const best = Math.max(...pool.map(shortSide));
@@ -45,10 +49,14 @@ export function pickVideo(tracks, maxShort) {
 
 /** 音轨只用来转写和算音量，挑最小的一条。 */
 export function pickAudio(tracks = []) {
-  return [...(tracks ?? [])].filter((t) => t.baseUrl || t.base_url).sort((a, b) => a.bandwidth - b.bandwidth)[0] ?? null;
+  return [...(tracks ?? [])].filter((t) => urlsOf(t).length).sort((a, b) => a.bandwidth - b.bandwidth)[0] ?? null;
 }
 
-const urlsOf = (t) => [t.baseUrl ?? t.base_url, ...(t.backupUrl ?? t.backup_url ?? [])].filter(Boolean);
+function urlsOf(t) {
+  const backup = t?.backupUrl ?? t?.backup_url;
+  return [t?.baseUrl, t?.base_url, ...(Array.isArray(backup) ? backup : [])]
+    .filter((url) => typeof url === 'string' && url.trim());
+}
 
 /** 放大看时直接从远程取帧（ffmpeg 按需 seek，不整段下载）。 */
 export async function directStream(client, { bvid, cid, maxShort }) {
@@ -73,7 +81,7 @@ export function ffmpegReady(cfg) {
 /** 设置页下载完 ffmpeg 后清掉缓存。 */
 export function resetFfmpegCheck() { ffmpegChecked.clear(); }
 
-export const mediaDirOf = (cfg) => cfg.mediaDir || path.join(os.tmpdir(), 'dsh-bili-eyes', 'media');
+export const mediaDirOf = (cfg) => cachePath(cfg.mediaDir, 'media') || path.join(os.tmpdir(), 'dsh-bili-eyes', 'media');
 
 async function download(urls, file, signal) {
   let last; let lastUrl;
@@ -81,16 +89,16 @@ async function download(urls, file, signal) {
     try {
       const r = await fetch(url, { headers: { 'user-agent': UA, referer: REFERER }, signal });
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(file));
+      await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(file), { signal });
       return;
     } catch (e) { last = e; lastUrl = url; if (signal?.aborted) break; }
   }
   throw new Error(`视频下载失败：${errText(last, lastUrl)}`);
 }
 
-function run(bin, args, timeoutMs) {
+function run(bin, args, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
-    execFile(bin, args, { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 << 20 }, (err, _out, stderr) => {
+    execFile(bin, args, { signal, timeout: timeoutMs, windowsHide: true, maxBuffer: 4 << 20 }, (err, _out, stderr) => {
       if (err) reject(new Error(String(stderr || err.message).trim().split('\n').slice(-2).join(' ').slice(0, 200)));
       else resolve();
     });
@@ -102,7 +110,7 @@ function prune(dir, maxBytes, keep) {
   let files;
   try {
     files = fs.readdirSync(dir).filter((f) => /^BV\w+-p\d+-\d+p\.mp4$/.test(f))
-      .map((f) => { const p = path.join(dir, f); const st = fs.statSync(p); return { p, size: st.size, at: st.mtimeMs }; })
+      .map((f) => { const p = path.join(dir, f); const st = fs.lstatSync(p); return { p, size: st.size, at: Math.max(st.atimeMs, st.mtimeMs) }; })
       .sort((a, b) => a.at - b.at);
   } catch { return; }
   let total = files.reduce((n, f) => n + f.size, 0);
@@ -113,41 +121,72 @@ function prune(dir, maxBytes, keep) {
   }
 }
 
+// 分镜库将 mtime 计入扫描和台词缓存键。最近使用只更新 atime，避免重复扫描。
+// Windows 上持久化访问时间可能被关闭，显式触碰时也只精确到一分钟。
+function touchMedia(file, st) {
+  if (Date.now() - st.atimeMs < 60_000) return st;
+  try {
+    fs.utimesSync(file, new Date(), st.mtimeMs / 1000);
+    return fs.lstatSync(file);
+  } catch { return st; }
+}
+
+async function awaitableInfo(job, cfg, deferProbe) {
+  const media = await job;
+  if (deferProbe || !media.cached || media.height) return media;
+  const info = await probeCached(media.file, fs.lstatSync(media.file), mediaBins(cfg).ffprobePath);
+  return { ...media, height: shortSide(info) || null, codec: info.videoCodec };
+}
+
 const inflight = new Map();
 /**
  * 下载一个分 P 到本地，返回 mp4 路径。同一视频同一档清晰度只下一次（缓存在 mediaDir）。
- * @returns {Promise<{file:string, height:number, codec:string, bytes:number, cached:boolean}>}
+ * 文件名是请求档位。给分镜库时由它探测实际短边，单独调用时在这里探测。
+ * @returns {Promise<{file:string, height:number|null, codec:string, bytes:number, cached:boolean}>}
  */
-export function downloadVideo(client, { bvid, cid, page = 1, maxShort, cfg, timeoutMs = 300_000, log = () => {} }) {
-  const dir = mediaDirOf(cfg);
+export function downloadVideo(client, { bvid, cid, page = 1, maxShort, cfg, deferProbe = false, timeoutMs = 300_000, log = () => {}, signal: parent }) {
+  const dir = cfg.mediaDir ? prepareCache(cfg.mediaDir, 'media') : mediaDirOf(cfg);
   const file = path.join(dir, `${bvid}-p${page}-${maxShort}p.mp4`);
-  if (inflight.has(file)) return inflight.get(file);
+  if (inflight.has(file)) return awaitableInfo(inflight.get(file), cfg, deferProbe);
   const job = (async () => {
-    try {
-      const st = fs.statSync(file);
-      const now = new Date();
-      fs.utimesSync(file, now, now);   // 用到就算新的，清理时排后面
-      return { file, height: null, codec: '', bytes: st.size, cached: true };
-    } catch { /* 没有缓存 */ }
+    const st = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (st && !st.isFile()) throw new Error('视频缓存路径不是普通文件');
+    if (st?.size) {
+      const current = touchMedia(file, st);
+      const hit = { file, height: null, codec: '', bytes: current.size, cached: true };
+      if (deferProbe) return hit;
+      const info = await probeCached(file, current, mediaBins(cfg).ffprobePath).catch(() => null);
+      parent?.throwIfAborted();
+      if (info) return { ...hit, height: shortSide(info) || null, codec: info.videoCodec };
+      log('无法读取视频缓存，重新获取');
+    }
     fs.mkdirSync(dir, { recursive: true });
     const dash = await client.playurl(bvid, cid);
     let v = pickVideo(dash.video, maxShort);
+    let sizeLimited = false;
     // 老视频只有 AVC，长片体积会很大（40 分钟 480P 约 240 MB）：估算超过 200 MB 就降一档
     while (v && (dash.duration || 0) * v.bandwidth / 8 > 200 * 1048576) {
       const lower = pickVideo(dash.video, shortSide(v) - 1);
       if (!lower || shortSide(lower) >= shortSide(v)) break;
+      sizeLimited = true;
       v = lower;
     }
     const a = pickAudio(dash.audio);
+    if (dash.audio?.length && !a) throw new Error('音轨缺少可用下载地址', { cause: 'missing-audio-url' });
     if (!v) throw new Error('没有可用的画面轨');
     const tmp = `${file}.${process.pid}`;
-    const signal = AbortSignal.timeout(timeoutMs);
+    const stop = new AbortController();
+    const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(timeoutMs), ...(parent ? [parent] : [])]);
     const t = Date.now();
     try {
-      await Promise.all([download(urlsOf(v), `${tmp}.v`, signal), a ? download(urlsOf(a), `${tmp}.a`, signal) : null]);
+      const tracks = [download(urlsOf(v), `${tmp}.v`, signal)];
+      if (a) tracks.push(download(urlsOf(a), `${tmp}.a`, signal));
+      try { await Promise.all(tracks); }
+      catch (e) { stop.abort(); await Promise.allSettled(tracks); throw e; }
+      signal.throwIfAborted();
       const { ffmpegPath } = mediaBins(cfg);
       await run(ffmpegPath, ['-hide_banner', '-v', 'error', '-y', '-i', `${tmp}.v`, ...(a ? ['-i', `${tmp}.a`] : []),
-        '-map', '0:v:0', ...(a ? ['-map', '1:a:0'] : []), '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', tmp], 120_000);
+        '-map', '0:v:0', ...(a ? ['-map', '1:a:0'] : []), '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', tmp], 120_000, signal);
       fs.renameSync(tmp, file);
     } finally {
       for (const f of [`${tmp}.v`, `${tmp}.a`, tmp]) fs.rmSync(f, { force: true });
@@ -156,7 +195,7 @@ export function downloadVideo(client, { bvid, cid, page = 1, maxShort, cfg, time
     const codec = String(v.codecs).split('.')[0];
     log(`下载了 ${bvid} P${page}：${shortSide(v)}P ${codec}，${(bytes / 1048576).toFixed(1)} MB，${((Date.now() - t) / 1000).toFixed(1)} 秒`);
     prune(dir, cfg.mediaMaxMb * 1048576, file);
-    return { file, height: shortSide(v), codec, bytes, cached: false };
+    return { file, height: shortSide(v) || null, codec, bytes, cached: false, sizeLimited };
   })().finally(() => inflight.delete(file));
   inflight.set(file, job);
   return job;

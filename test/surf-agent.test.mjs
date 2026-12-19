@@ -29,7 +29,7 @@ function fakeLlm(turns) {
   return {
     seen,
     async *stream(opts) {
-      seen.push(JSON.parse(JSON.stringify({ messages: opts.messages, tools: Boolean(opts.tools), effort: opts.reasoningEffort })));
+      seen.push(JSON.parse(JSON.stringify({ sessionId: opts.sessionId, messages: opts.messages, tools: Boolean(opts.tools), effort: opts.reasoningEffort })));
       const t = turns.shift() ?? { text: '{"picks":[]}' };
       if (t.calls) {
         for (const [i, c] of t.calls.entries()) yield { type: 'block-end', index: i, block: { type: 'tool-call', id: `call${seen.length}-${i}`, name: c[0], arguments: JSON.stringify(c[1]) } };
@@ -67,6 +67,8 @@ test('顺着逛：搜 → 打开 → 评论 → finish；只交打开过的，�
   assert.deepEqual(r.picks.map((p) => p.bvid), [vid(2).bvid, vid(1).bvid], 'V3 没打开过，不算');
   assert.deepEqual(r.trail, ['搜「科普」', '打开 V2', '楼中楼 C1', '打开 V1']);
   // 第二次调用：assistant 带 source、tool 结果紧跟着、素材包了一层
+  assert.match(llm.seen[0].sessionId, /^bili-eyes-surf-/);
+  assert.equal(new Set(llm.seen.map((o) => o.sessionId)).size, 1);
   const m = llm.seen[1].messages;
   assert.equal(m[1].role, 'assistant');
   assert.equal(m[1].source.kind, 'model');

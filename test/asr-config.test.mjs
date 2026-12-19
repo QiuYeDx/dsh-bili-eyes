@@ -58,3 +58,32 @@ test('测试按钮：能用 / key 不对 / 本机服务没开（有自动启动�
   saveAsr({ mode: 'custom', baseUrl: 'http://127.0.0.1:1/v1', model: 'm', start: ['x'] }, g);
   assert.match((await testAsr({ file: g, fetchImpl: async () => { throw new TypeError('fetch failed'); } })).message, /自动启动/);
 });
+
+test('切换转写地址时不转用旧密钥，返回原服务时也要重新填写', async () => {
+  const f = file();
+  const saved = { mode: 'custom', baseUrl: 'https://asr.example/v1', model: 'test' };
+  saveAsr({ ...saved, key: 'old-value' }, f);
+  assert.equal(saveAsr({ ...saved, baseUrl: saved.baseUrl + '/', key: '  ' }, f).hasKey, true);
+  assert.throws(() => saveAsr({ mode: 'siliconflow', key: ' ' }, f), /API Key/);
+  assert.equal(saveAsr({ ...saved, baseUrl: 'https://asr.example/v2' }, f).hasKey, false);
+  saveAsr({ mode: 'siliconflow', key: 'cloud-value' }, f);
+  assert.equal(saveAsr({ ...saved, baseUrl: 'http://127.0.0.1:9000/v1' }, f).hasKey, false);
+  let auth;
+  await testAsr({ file: f, fetchImpl: async (_, init) => { auth = init.headers.authorization; return { ok: true }; } });
+  assert.equal(auth, undefined);
+  assert.equal(saveAsr({ ...saved, key: 'new-value' }, f).hasKey, true);
+  assert.equal(JSON.parse(fs.readFileSync(f, 'utf8')).key, 'new-value');
+});
+
+test('测试服务的异常和错误响应不回显凭据', async () => {
+  const f = file();
+  saveAsr({ mode: 'siliconflow', key: 'private-value' }, f);
+  for (const fetchImpl of [
+    async () => ({ ok: false, status: 500, text: async () => 'private-value' }),
+    async () => { throw new Error('private-value'); },
+  ]) {
+    const r = await testAsr({ file: f, fetchImpl });
+    assert.equal(r.ok, false);
+    assert.doesNotMatch(r.message, /private-value/);
+  }
+});

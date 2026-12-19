@@ -117,6 +117,27 @@ function fakeBridgeSrc() {
   return { dir, bridge, restrict };
 }
 
+test('评论工具别名双向迁移，只移除插件写入的白名单行，保留已有桥接项', async () => {
+  const { dir, restrict } = fakeBridgeSrc();
+  const { toolsFor } = await import('../src/tool-list.js');
+  const file = path.join(dir, 'plugins', 'qq-agent-presets', 'qq-tool-restrict.mjs');
+  const manual = restrict.replace("  'read_file',", "  'read_file',\r\n  'bili_comments', // 其他插件");
+  fs.writeFileSync(file, manual);
+  const tools = toolsFor({ commentsTool: 'bili_eyes_comments' });
+  applyPatches(dir);
+  assert.deepEqual(patchStatus(dir, tools).whitelist.obsolete, ['bili_comments']);
+  applyPatches(dir, { tools });
+  assert.equal(patchStatus(dir, tools).whitelist.missing.length, 0);
+  assert.deepEqual(patchStatus(dir, tools).whitelist.obsolete, []);
+  assert.ok(applyPatches(dir, { tools }).every((s) => s.result === 'skip'));
+  assert.match(fs.readFileSync(file, 'utf8'), /'bili_comments', \/\/ 其他插件/);
+  assert.deepEqual(patchStatus(dir).whitelist.obsolete, ['bili_eyes_comments']);
+  applyPatches(dir);
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /bili_eyes_comments/);
+  applyPatches(dir, { revert: true });
+  assert.equal(fs.readFileSync(file, 'utf8'), manual);
+});
+
 test('桥接补丁：打上、重复打不变、还原后和原文件一字不差；不像桥接的目录直接报错', async () => {
   const { dir, bridge, restrict } = fakeBridgeSrc();
   const { ALL_TOOLS } = await import('../src/tool-list.js');

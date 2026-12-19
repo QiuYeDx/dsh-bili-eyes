@@ -22,11 +22,11 @@ const item = (k, o = {}) => ({ key: `r${k}`, source: 'guard', oid: '100', type: 
 const askWith = (arr) => async () => JSON.stringify(arr);
 const freshSt = () => ({ ...loadEngine(path.join(tmp, 'none.json')) });
 
-test('模型的判断：认得出的留下，认不出的丢掉；不认识的类别当成不回', () => {
+test('模型的判断：认得出的留下，认不出的丢掉；不认识的类别留给重试', () => {
   const v = parseVerdicts('好的：[{"k":1,"cat":"question","reply":"在设置里搜","why":"问怎么装"},{"k":9,"cat":"chat"},{"k":2,"cat":"奇怪"},{"k":1,"cat":"chat"}]', 3);
-  assert.equal(v.length, 2);
+  assert.equal(v.length, 1);
   assert.equal(v[0].cat, 'question');
-  assert.equal(v[1].cat, 'skip');
+  assert.equal(parseVerdicts('[{"k":2,"cat":"skip"}]', 2)[0].cat, 'skip');
   assert.deepEqual(parseVerdicts('不是 JSON', 2), []);
 });
 

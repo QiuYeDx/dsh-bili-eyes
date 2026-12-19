@@ -15,6 +15,11 @@ function readRaw(file) {
 
 const isLocal = (u) => { try { return ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(new URL(u).hostname); } catch { return false; } };
 
+// 绑定到完整的服务地址，兼容末尾的斜杠。未知或无效地址不能沿用原密钥。
+function endpoint(value) {
+  try { return new URL(value).href.replace(/\/$/, ''); } catch { return ''; }
+}
+
 /** 给页面看的配置（不含 key）。 */
 export function asrView(file = ASR_FILE) {
   const raw = readRaw(file);
@@ -23,7 +28,7 @@ export function asrView(file = ASR_FILE) {
   return {
     file,
     configured: Boolean(baseUrl) && (Boolean(raw.key) || isLocal(baseUrl)),
-    mode: /siliconflow\.cn/i.test(baseUrl) ? 'siliconflow' : baseUrl ? 'custom' : 'none',
+    mode: endpoint(baseUrl) === SILICONFLOW.baseUrl ? 'siliconflow' : baseUrl ? 'custom' : 'none',
     baseUrl, model: String(raw.model ?? ''), language: String(raw.language ?? 'zh'),
     hasKey: Boolean(raw.key),
     start: Array.isArray(raw.manage?.start) ? raw.manage.start : [],
@@ -32,7 +37,7 @@ export function asrView(file = ASR_FILE) {
 }
 
 /**
- * 保存。mode：siliconflow / custom。key 留空 = 保持原来的；start 是数组（空数组 = 不自动启动）。
+ * 保存。mode：siliconflow / custom。同一服务地址下 key 留空保留原值；start 是数组（空数组 = 不自动启动）。
  * 返回新的 asrView。
  */
 export function saveAsr({ mode, baseUrl, model, key, language, start }, file = ASR_FILE) {
@@ -40,7 +45,6 @@ export function saveAsr({ mode, baseUrl, model, key, language, start }, file = A
   const next = { ...prev };
   if (mode === 'siliconflow') {
     Object.assign(next, SILICONFLOW);
-    if (!key && !prev.key) throw new Error('硅基流动要填 API Key');
     delete next.manage;   // 云端不用启动本机服务
   } else if (mode === 'custom') {
     let u;
@@ -53,11 +57,14 @@ export function saveAsr({ mode, baseUrl, model, key, language, start }, file = A
     if (cmd.length) next.manage = { waitMs: 90_000, idleMs: 600_000, ...(prev.manage ?? {}), start: cmd };
     else delete next.manage;
   } else throw new Error('不认识的方式');
-  if (key) next.key = String(key).trim();
+  if (endpoint(prev.baseUrl) !== next.baseUrl) delete next.key;
+  const supplied = String(key ?? '').trim();
+  if (supplied) next.key = supplied;
+  if (mode === 'siliconflow' && !next.key) throw new Error('硅基流动要填 API Key');
   next.language = String(language || prev.language || 'zh');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 1));
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 1), { mode: 0o600 });
   fs.renameSync(tmp, file);
   return asrView(file);
 }
@@ -89,11 +96,11 @@ export async function testAsr({ file = ASR_FILE, fetchImpl = fetch } = {}) {
     const r = await fetchImpl(`${String(raw.baseUrl).replace(/\/$/, '')}/audio/transcriptions`, { method: 'POST', body: form, headers: raw.key ? { authorization: `Bearer ${raw.key}` } : {}, signal: AbortSignal.timeout(30_000) });
     const ms = Date.now() - t;
     if (r.status === 401 || r.status === 403) return { ok: false, ms, message: 'API Key 不对（服务拒绝了）' };
-    if (!r.ok) return { ok: false, ms, message: `服务返回 HTTP ${r.status}：${(await r.text().catch(() => '')).slice(0, 120)}` };
+    if (!r.ok) return { ok: false, ms, message: `服务返回 HTTP ${r.status}` };
     return { ok: true, ms, message: '连得上，转写接口能用' };
   } catch (e) {
     const local = isLocal(raw.baseUrl);
     if (local && raw.manage?.start) return { ok: false, ms: Date.now() - t, message: '本机服务现在没开（配置了自动启动：看到没字幕的视频时会自己拉起，这里不会去启动它）' };
-    return { ok: false, ms: Date.now() - t, message: `连不上：${e?.cause?.code ?? e?.message ?? e}` };
+    return { ok: false, ms: Date.now() - t, message: e?.name === 'TimeoutError' ? '连接转写服务超时' : '连不上转写服务，请检查服务地址和网络' };
   }
 }

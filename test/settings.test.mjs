@@ -54,8 +54,8 @@ test('每小时最多转达几次可以是 0（一律不转达）', () => {
 
 test('清空路径后撤掉自己设过的环境变量，不动外部的', () => {
   const env = { DSH_FFMPEG_PATH: 'C:/outside/ffmpeg.exe' };
-  applyEnv({ ...DEFAULTS, cacheDir: 'E:/c' }, env);
-  assert.equal(env.DSH_VIDEO_CACHE_DIR, 'E:/c');
+  applyEnv({ ...DEFAULTS, cacheDir: tmp }, env);
+  assert.equal(env.DSH_VIDEO_CACHE_DIR, path.join(tmp, '.dsh-bili-eyes-storyboard'));
   applyEnv({ ...DEFAULTS }, env);
   assert.equal(env.DSH_VIDEO_CACHE_DIR, undefined);
   assert.equal(env.DSH_FFMPEG_PATH, 'C:/outside/ffmpeg.exe');
@@ -79,9 +79,11 @@ test('接口：只接受同源，清理拒绝过短路径', async () => {
   const dir = path.join(tmp, 'cache-x');
   fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'sub', 'a.bin'), Buffer.alloc(10));
-  assert.deepEqual([dirStats(dir).files, dirStats(dir).bytes], [1, 10]);
-  assert.equal(clearDir(dir).files, 1);
-  assert.equal(dirStats(dir).files, 0);
+  fs.writeFileSync(path.join(dir, '1234567890abcdef-1.png'), Buffer.alloc(5));
+  assert.equal(dirStats(dir, 'results').bytes, 5);
+  assert.equal(clearDir(dir, 'results').files, 1);
+  assert.equal(dirStats(dir, 'results').files, 0);
+  assert.equal(fs.statSync(path.join(dir, 'sub', 'a.bin')).size, 10);
   assert.deepEqual(await toolVersion('ffmpeg', 'C:/Windows/notepad.exe'), { ok: false, error: '不是 ffmpeg' });
 });
 

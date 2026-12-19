@@ -1,4 +1,5 @@
 // 工具层：把模型给的参数（链接、rpid、收件箱编号）换成写操作要的参数，交给 act.js；收件箱轮询也在这里。
+import { randomUUID } from 'node:crypto';
 import { loadConfig, DEFAULTS, isFriend } from './config.js';
 import { videoUp, videoAudience, replyAudience } from './audience.js';
 import { loadCredential } from './credential.js';
@@ -7,9 +8,11 @@ import { request, confirm, checkText, loadDrafts, readAudit, ownFollows, ownFavs
 import { resolveUp } from './feed.js';
 import { watchedUp } from './seen-ups.js';
 import { parseInput } from './url.js';
-import { nativeApprover } from './gate.js';
+import { pausedTasks, beginTask } from './task-state.js';
+import { meter } from './model-usage.js';
+import { nativeApprover, sessionContext } from './gate.js';
 import { ensureDevice } from './device.js';
-import { loadInbox, saveInbox, checkInbox, deliver, inQuiet, formatInbox, markItems, byEngine } from './inbox.js';
+import { loadInbox, saveInbox, checkInbox, deliver, inQuiet, formatInbox, inboxLock, markStored, byEngine } from './inbox.js';
 import { loadEngine, saveEngine, processBatch, reportLines, sendReport, engineLock } from './engine.js';
 import { tidyEmotes, droppedNote, hasWords, refreshIfStale } from './emote.js';
 import { pickSticker } from './sticker.js';
@@ -46,13 +49,18 @@ export async function writeClient(cfg) {
   if (!cred) throw new InputError('B站没登录，先在设置页扫码登录（建议用小号）');
   const client = makeClient({ ...cfg, useLogin: true }).client;
   await ensureDevice(client);
+  // 频率等待、签名、上传表情包等步骤都可能跨过暂停或换号。实际 POST 前最后检查一次。
+  client.beforeWrite = () => {
+    if (loadConfig().writePaused) throw new ActError('主人在设置页按了「全部停下」');
+    if (loadCredential()?.cookies?.SESSDATA !== client.cookies.SESSDATA) throw new ActError('登录状态已改变，请重新发起操作');
+  };
   return client;
 }
 
 const opts = (cfg, client, exec, extra = {}) => ({ cfg, client, sessionId: sessionIdOf(exec), session: exec?.agent?.session ?? null, approve: nativeApprover(exec), via: 'tool', ...extra });
 
 async function afterSent(r, inboxId, note = '') {
-  if (r.status === 'sent' && inboxId) { const st = loadInbox(); if (markItems(st, [inboxId], 'done')) saveInbox(st); }
+  if (r.status === 'sent' && inboxId) await markStored([inboxId], 'done');
   return note ? { ...r, text: `${r.text}${note}` } : r;
 }
 
@@ -103,7 +111,23 @@ export async function favTool(args, exec, { cfg = loadConfig() } = {}) {
   return request({ kind, payload, preview, target: { bvid: v.bvid, title: v.title, oid: String(v.aid), url, why }, own, audience: videoAudience(cfg, v.owner?.mid) }, opts(cfg, client, exec));
 }
 
-export async function commentTool(args, exec, { cfg = loadConfig() } = {}) {
+// 白名单可能来自旧版桥接，读取、修改、按编号回复都必须在插件内做同一项检查。
+const inboxDenied = () => ({ status: 'refused', text: '收件箱仅限主人使用，请在主人私聊或 DSH 设置页处理。' });
+async function allowInbox(exec, cfg, gateOpts, action) {
+  const session = exec?.agent?.session ?? exec?.session;
+  const sessionId = sessionIdOf(exec) || session?.header?.id;
+  if (!sessionId) return false;
+  const ctx = await sessionContext(cfg, { sessionId, session }, gateOpts);
+  if (!ctx.trusted) return false;
+  if (ctx.gate !== 'builtin') return true;
+  // 内置门卫只能推断来源，不能证明身份。由本机主人逐次允许。
+  if (!session?.header || session.header.parentSession) return false;
+  const approve = nativeApprover(exec);
+  return Boolean(approve && await approve('允许当前会话' + action + ' B站收件箱？其中可能包含私人消息。') === 'allowed-once');
+}
+
+export async function commentTool(args, exec, { cfg = loadConfig(), gateOpts } = {}) {
+  if (args.inbox && !await allowInbox(exec, cfg, gateOpts, '按编号回复')) return inboxDenied();
   const client = await writeClient(cfg);
   const name = await ownerName(client, cfg).catch(() => '');
   let kind = 'comment'; let target; let payload; let who = ''; let inboxId = ''; let audience;
@@ -205,12 +229,19 @@ export async function followTool(args, exec, { cfg = loadConfig() } = {}) {
   return request({ kind, payload: { mid: u.mid }, preview, target: { mid: String(u.mid), name: u.name, why }, watched: Boolean(seen), own, audience: isFriend(cfg, u.mid) ? 'own' : 'out' }, opts(cfg, client, exec));
 }
 
-export async function confirmTool(args, exec, { cfg = loadConfig() } = {}) {
+export async function confirmTool(args, exec, { cfg = loadConfig(), gateOpts } = {}) {
   const id = Math.round(Number(String(args.draft ?? '').replace(/^#/, '')));
   if (!(id > 0)) throw new InputError('draft 是草稿编号（#后面的数字）');
+  const d = loadDrafts().list.find((x) => x.id === id);
+  if ((d?.kind === 'dm' || d?.payload?.inbox || d?.target?.engine === 'inbox') && !await allowInbox(exec, cfg, gateOpts, '处理关联草稿')) return inboxDenied();
   const decision = args.decision === 'drop' ? 'drop' : 'send';
   const client = decision === 'send' ? await writeClient(cfg) : null;
-  const r = await confirm(id, decision, opts(cfg, client, exec));
+  return handleDraft(id, decision, opts(cfg, client, exec, { gateOpts }));
+}
+
+// 设置页和聊天确认后统一更新关联的收件箱条目。
+export async function handleDraft(id, decision, options) {
+  const r = await confirm(id, decision, options);
   if (r.status === 'sent') {
     const d = loadDrafts().list.find((x) => x.id === id);
     if (d?.payload?.inbox) await afterSent(r, d.payload.inbox);
@@ -218,41 +249,56 @@ export async function confirmTool(args, exec, { cfg = loadConfig() } = {}) {
   return r;
 }
 
-export async function inboxTool(args) {
-  const st = loadInbox();
+export async function inboxTool(args, exec, { cfg = loadConfig(), gateOpts } = {}) {
   const action = ['done', 'ignore'].includes(args.action) ? args.action : 'list';
-  if (action === 'list') return { status: 'ok', text: formatInbox(st) };
-  const n = markItems(st, args.ids, action === 'done' ? 'done' : 'ignored');
-  saveInbox(st);
+  const label = { done: '标记处理完', ignore: '忽略消息', list: '查看' }[action];
+  if (!await allowInbox(exec, cfg, gateOpts, label)) return inboxDenied();
+  if (action === 'list') return { status: 'ok', text: formatInbox(loadInbox()) };
+  const n = await markStored(args.ids, action === 'done' ? 'done' : 'ignored');
   return { status: 'ok', text: `标记了 ${n} 条为${action === 'done' ? '处理完' : '忽略'}。` };
 }
 
 // ── 收件箱轮询 ────────────────────────────────────────────────────────────
 let polling = false;
-const STATUS_AFTER = { replied: 'done', draft: 'notified', notified: 'notified', skipped: 'ignored', failed: 'ignored' };
+const STATUS_AFTER = { replied: 'done', draft: 'notified', notified: 'notified', skipped: 'ignored', failed: 'notified', manual: 'notified' };
 
 /** 收件箱条目 → 评论引擎的条目 */
 export function engineItem(x) {
-  return { key: x.id, source: 'inbox', inbox: x.id, oid: x.target.oid, type: x.target.type, root: x.target.root, parent: x.target.parent, rpid: x.target.parent, at: x.at, user: x.user, text: x.text, mine: x.mine, bvid: x.where?.bvid ?? '', title: x.where?.title ?? '', url: x.where?.uri ?? '' };
+  return { key: x.id, retry: x.retry, sending: x.sending, source: 'inbox', inbox: x.id, oid: x.target.oid, type: x.target.type, root: x.target.root, parent: x.target.parent, rpid: x.target.parent, at: x.at, user: x.user, text: x.text, mine: x.mine, bvid: x.where?.bvid ?? '', title: x.where?.title ?? '', url: x.where?.uri ?? '' };
 }
 
 /** 把还没处理的回复 / @ 交给评论引擎，结果写回收件箱条目。返回处理了几条。 */
-async function handleWithEngine(st, cfg, { getAsk, now, selfMid, log, deps = {} }) {
-  const items = st.items.filter((x) => x.status === 'new' && byEngine(x, cfg)).slice(0, 12);
-  if (!items.length) return 0;
+async function handleWithEngine(st, cfg, { getAsk, now, selfMid, log, task, deps = {} }) {
+  const items = st.items.filter((x) => x.status === 'new' && byEngine(x, cfg) && !(x.retry?.after > now)).slice(0, 12);
+  if (!items.length && !loadEngine().pendingReport.length) return 0;
   return engineLock(async () => {
+    const { signal } = task;
+    signal.throwIfAborted();
     const est = loadEngine();
-    const client = await (deps.writeClient ?? writeClient)(cfg);
-    const name = await ownerName(client, cfg).catch(() => '');
-    const res = await processBatch(items.map(engineItem), { cfg, ask: getAsk?.() ?? null, client, selfMid, ownerName: name, st: est, now, deps });
+    const batch = items.map(engineItem);
+    let res = { results: [] };
+    if (batch.length) {
+      task.phase = `判断 ${batch.length} 条消息`;
+      const client = await (deps.writeClient ?? writeClient)(cfg);
+      const name = await ownerName(client, cfg).catch(() => '');
+      res = await processBatch(batch, {
+        cfg, signal, ask: getAsk?.('inbox') ?? null, client, selfMid, ownerName: name, st: est, now, deps,
+        beforeSend(x) { task.phase = '提交回复'; items.find((i) => i.id === x.key).sending = true; saveInbox(st); },
+      });
+      if (res.error) st.lastError = [st.lastError, res.error].filter(Boolean).join(' / ');
+    }
     for (const r of res.results) {
       const x = st.items.find((i) => i.id === r.key);
       if (!x) continue;
+      delete x.sending;
+      x.retry = batch.find((b) => b.key === r.key)?.retry;
       x.engine = { action: r.action, why: r.why ?? '', reply: r.reply ?? '', draft: r.draft ?? null, at: now };
       if (STATUS_AFTER[r.action]) x.status = STATUS_AFTER[r.action];
     }
     const lines = reportLines(res.results, cfg.inboxReport);
-    if (lines.length) await sendReport(lines, { cfg, st: est, now });
+    saveInbox(st);
+    task.phase = '转达处理结果';
+    await sendReport(lines, { cfg, st: est, now, signal, notifyImpl: deps.notify, persist: saveEngine });
     saveEngine(est);
     const n = res.results.filter((r) => r.action !== 'held').length;
     if (n) log(`收件箱：评论引擎处理了 ${n} 条`);
@@ -266,8 +312,14 @@ async function handleWithEngine(st, cfg, { getAsk, now, selfMid, log, deps = {} 
  * force=true（设置页「现在查一次」）时不看开关、间隔和安静时段，也不攒。
  * 返回 {checked, full, added, delivered, handled, baseline, error?}
  */
-export async function pollInbox({ force = false, cfg = loadConfig(), now = Date.now(), log = () => {}, getAsk = null, deps = {} } = {}) {
-  if (polling) return { checked: false, reason: '正在查' };
+export async function pollInbox(options = {}) {
+  if (polling) return { checked: false, reason: '正在查', error: '本轮还没结束' };
+  polling = true;
+  try { return await inboxLock(() => pollInboxLocked(options)); }
+  finally { polling = false; }
+}
+
+async function pollInboxLocked({ force = false, cfg = loadConfig(), now = Date.now(), log = () => {}, getAsk = null, deps = {} } = {}) {
   const st = loadInbox();
   const quiet = inQuiet(cfg.inboxQuiet, new Date(now));
   if (!force) {
@@ -275,38 +327,48 @@ export async function pollInbox({ force = false, cfg = loadConfig(), now = Date.
     if (quiet && cfg.inboxQuietMode === 'skip') return { checked: false, reason: '安静时段' };
     if (now - (st.lastPoll || 0) < cfg.inboxPollSeconds * 1000) return { checked: false, reason: '还没到时间' };
   }
+  if (pausedTasks().has('inbox')) return { checked: false, error: '收件箱已暂停，请先在任务中心恢复' };
   const cred = loadCredential();
   if (!cred) { st.lastPoll = now; st.lastCheck = now; st.lastError = 'B站没登录'; saveInbox(st); return { checked: false, error: st.lastError }; }
-  polling = true;
+  const task = beginTask('inbox', '检查未读数');
+  const { signal } = task;
   try {
     const client = deps.client ?? makeClient({ ...cfg, useLogin: true }).client;
     st.lastPoll = now;
     const key = (u) => (u ? `${u.reply}/${u.at}/${cfg.inboxDm ? u.dm : '-'}` : null);
-    let full = force || !st.baseline || now - st.lastCheck >= cfg.inboxIntervalSeconds * 1000;
+    let full = force || !st.baseline || !!st.lastError || Object.keys(st.baseline.scans ?? {}).length > 0 || now - st.lastCheck >= cfg.inboxIntervalSeconds * 1000;
     if (!full) {
       const k = key(await client.unread().catch(() => null));
       if (!k || k !== st.unread) full = true;
     }
     let r = { added: [], baseline: false };
     if (full) {
-      r = await checkInbox(client, { cfg, selfMid: Number(cred.cookies.DedeUserID) || 0, state: st, now });
-      st.unread = key(await client.unread().catch(() => null));
+      signal.throwIfAborted();
+      task.phase = '读取收件箱';
+      r = await checkInbox(client, { cfg, signal, selfMid: Number(cred.cookies.DedeUserID) || 0, state: st, now });
+      if (!r.error && !r.more) st.unread = key(await client.unread().catch(() => null));
+      saveInbox(st);
     }
+    signal.throwIfAborted();
     const hold = quiet && cfg.inboxQuietMode === 'hold' && !force;
     let delivered = 0; let handled = 0;
     if (!hold) {
-      delivered = await deliver(st, cfg, { now });
-      if (cfg.inboxReplyMode === 'notify' || cfg.inboxReplyMode === 'engine') handled = await handleWithEngine(st, cfg, { getAsk, now, selfMid: Number(cred.cookies.DedeUserID) || 0, log, deps });
+      task.phase = '转达新消息';
+      delivered = await deliver(st, cfg, { now, signal, notifyImpl: deps.notify });
+      if (delivered) saveInbox(st);
+      signal.throwIfAborted();
+      handled = await handleWithEngine(st, cfg, { getAsk, now, task, selfMid: Number(cred.cookies.DedeUserID) || 0, log, deps });
     }
-    st.lastError = '';
     saveInbox(st);
+    signal.throwIfAborted();
     if (r.added.length) log(`收件箱：新消息 ${r.added.length} 条，转达 ${delivered} 条${hold ? '（安静时段，先攒着）' : ''}`);
-    return { checked: true, full, added: r.added.length, delivered, handled, hold, baseline: r.baseline };
+    return { checked: true, full, added: r.added.length, delivered, handled, hold, baseline: r.baseline, error: st.lastError || undefined };
   } catch (e) {
-    st.lastCheck = now; st.lastError = clip(e?.message ?? e, 160);
+    if (signal.aborted) return { checked: false, cancelled: true, error: '已取消本轮任务' };
+    st.lastError = clip(e?.message ?? e, 160);
     saveInbox(st);
     return { checked: false, error: st.lastError };
-  } finally { polling = false; }
+  } finally { task.finish(); }
 }
 
 // ── 模型调用（bili_surf 用）────────────────────────────────────────────────
@@ -344,15 +406,20 @@ export async function lowestEffort(llm, target) {
   } catch { return undefined; }
 }
 
-export function makeAsk(llm, exec, cfg, host = null) {
-  const target = modelTarget(llm, exec, cfg, host);
+export function makeAsk(llm, exec, cfg, host = null, scope = 'surf') {
+  const comments = scope === 'guard' || scope === 'inbox';
+  const target = modelTarget(llm, exec, comments && cfg.engineModel ? { ...cfg, surfModel: cfg.engineModel } : cfg, host);
   if (!target) return null;
+  const measured = meter(llm, cfg, scope);
+  // 仅用于模型路由，后台会话号不参与门卫判断或写操作授权。
+  const id = sessionIdOf(exec) || exec?.agent?.session?.header?.id || exec?.session?.header?.id;
+  const sessionId = typeof id === 'string' && id.trim() && !/[\r\n]/.test(id) ? id : 'bili-eyes-' + randomUUID();
   let effort;   // 第一次调用时查
   const ask = async ({ system, user, maxTokens = 800, timeoutMs = 90_000 }) => {
     if (effort === undefined) effort = (await lowestEffort(llm, target)) ?? null;
     let out = '';
     const signal = AbortSignal.timeout(timeoutMs);
-    for await (const chunk of llm.stream({ provider: target.provider, model: target.model, system: wellFormed(system), messages: [{ role: 'user', content: [{ type: 'text', text: wellFormed(user) }] }], maxTokens, temperature: 0.3, signal, ...(effort ? { reasoningEffort: effort } : {}) })) {
+    for await (const chunk of measured.stream({ sessionId, provider: target.provider, model: target.model, system: wellFormed(system), messages: [{ role: 'user', content: [{ type: 'text', text: wellFormed(user) }] }], maxTokens, temperature: 0.3, signal, ...(effort ? { reasoningEffort: effort } : {}) })) {
       if (chunk?.type === 'text-delta') out += chunk.text;
       if (chunk?.type === 'finish' && (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')) {
         throw new Error(chunk.reason.failure?.message || chunk.reason.failure?.code || chunk.reason.kind);
@@ -361,7 +428,9 @@ export function makeAsk(llm, exec, cfg, host = null) {
     return out;
   };
   // bili_surf 的「顺着逛」要自己多轮调模型：把模型服务和目标挂在 ask 上带过去
-  ask.llm = llm;
+  ask.sessionId = sessionId;
+  ask.llm = measured;
+  ask.usage = measured.stats;
   ask.target = target;
   ask.effort = async () => { if (effort === undefined) effort = (await lowestEffort(llm, target)) ?? null; return effort ?? undefined; };
   return ask;

@@ -9,6 +9,8 @@
 //   5. 这一圈里「先问主人」起的草稿，经门卫转达一句让主人点头（没有门卫就留在「待同意」里）
 // 状态在 $DSH_HOME/bili-eyes/auto-surf.json：今天的计划、跑过的、最近 30 次的结果（设置页「冲浪 → 自己逛」显示）。
 import fs from 'node:fs';
+import { setTimeout as wait } from 'node:timers/promises';
+import { beginTask, pausedTasks } from './task-state.js';
 import path from 'node:path';
 import { DATA_DIR, loadConfig, permFor } from './config.js';
 import { clip } from './look.js';
@@ -81,13 +83,28 @@ export function ensurePlan(st, cfg, now, rand = Math.random) {
   if (!cur) return st;
   const lo = Math.max(0, Math.min(cfg.autoSurfMin, cfg.autoSurfMax));
   const hi = Math.max(cfg.autoSurfMin, cfg.autoSurfMax);
-  const planKey = `${cfg.autoSurfWindow}|${lo}|${hi}|${cfg.autoSurfGapMinutes}`;
+  const planKey = scheduleKey(cfg);
   if (st.day === cur.key && st.plan === planKey) return st;
   const done = st.day === cur.key ? st.done : [];
   const n = lo + Math.floor(rand() * (hi - lo + 1));
   const from = Math.max(cur.win[0], now, done.length ? Math.max(...done) + cfg.autoSurfGapMinutes * 60_000 : 0);
   const slots = planSlots(from, cur.win[1], n - done.length, cfg.autoSurfGapMinutes * 60_000, rand);
   return { ...st, day: cur.key, plan: planKey, slots: [...done, ...slots].sort((a, b) => a - b), done };
+}
+
+function scheduleKey(cfg) {
+  const lo = Math.max(0, Math.min(cfg.autoSurfMin, cfg.autoSurfMax));
+  const hi = Math.max(cfg.autoSurfMin, cfg.autoSurfMax);
+  return `${cfg.autoSurfWindow}|${lo}|${hi}|${cfg.autoSurfGapMinutes}`;
+}
+
+/** 展示已落盘的计划。读取设置页不能自己再随机排一个不同的时间表。 */
+export function savedPlan(st, cfg, now = Date.now()) {
+  const cur = currentWindow(cfg.autoSurfWindow, now);
+  if (!cur || st.day !== cur.key || st.plan !== scheduleKey(cfg)) {
+    return { ...st, day: '', plan: '', slots: [], done: [] };
+  }
+  return now < cur.win[1] ? st : { ...st, slots: st.done };
 }
 
 /** 到点了没有：有一个过了时间、还没跑、而且还在时间段里的时刻。 */
@@ -110,7 +127,7 @@ export function postedToday(entries, now = Date.now()) {
 /** 这一圈要问模型哪几件事（关着的开关、权限表里后台做不了的都不问，省得白问）。 */
 export function decideParts(cfg) {
   return {
-    comments: cfg.autoSurfComment ? 1 : 0,
+    comments: cfg.autoSurfComment && canBackground(cfg, 'comment') ? 1 : 0,
     recommend: waysOf(cfg).length > 0,
     likes: Boolean(cfg.autoSurfLike) && canBackground(cfg, 'like'),
     favs: Boolean(cfg.autoSurfFav) && canBackground(cfg, 'fav'),
@@ -174,6 +191,7 @@ const MAX_PACE_S = 90;   // 再久就不等了，照实记成被拦下（主人�
 /** 一圈里连着做几件事时，等够 act.js 要的间隔再发。间隔多长由 act.js 说了算，这里只照它给的 wait 等。 */
 async function paced(d, req, opt) {
   for (let i = 0; ; i += 1) {
+    opt.signal.throwIfAborted();
     const res = await d.request(req, opt);
     if (res?.status !== 'refused' || !(res.wait > 0) || res.wait > MAX_PACE_S || i >= 2) return res;
     await d.sleep((res.wait + 1) * 1000);
@@ -186,25 +204,35 @@ let running = false;
  * @param {{cfg?, ask, log?, now?, reason?:'schedule'|'manual', deps?:{surf, request, notify, writeClient, ownerName}}} o
  */
 export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, now = Date.now(), reason = 'schedule', deps = {} } = {}) {
-  const d = { surf, request, notify, writeClient, ownerName, readAudit: () => readAudit(2000), sleep: (ms) => new Promise((r) => setTimeout(r, ms)), ...deps };
-  if (running) return { at: now, ok: false, error: '上一次还没逛完' };
+  const d = { surf, request, notify, writeClient, ownerName, readAudit: () => readAudit(2000), ...deps };
+  if (running) return { at: now, busy: true, ok: false, error: '上一次还没逛完', picks: [], comments: [] };
+  if (pausedTasks().has('auto')) return { at: now, paused: true, ok: false, error: '自己逛已暂停，请在任务中心恢复', picks: [], comments: [] };
+  const task = beginTask('auto', '浏览视频');
+  const { signal } = task;
+  if (!deps.sleep) d.sleep = (ms) => wait(ms, undefined, { signal });
   running = true;
   const rec = { at: now, reason, ok: false, picks: [], comments: [], recommend: null, error: '' };
   try {
     if (!ask) throw new Error('没有可用的模型（DSH 里没有默认模型，或设置里的模型写错了）');
     const r = await d.surf({ picks: cfg.surfPicks }, { cfg, ask, log, source: 'auto' });
+    signal.throwIfAborted();
     const items = r.items ?? [];
     rec.picks = items.map((x) => ({ bvid: x.bvid, title: x.title }));
     rec.steps = r.meta?.steps ?? 0;
     if (!items.length) { rec.ok = true; rec.note = '这圈没逛到东西'; return rec; }
-    const ways = waysOf(cfg);
+    const ways = waysOf(cfg).filter((w) => w === 'notify' ? gateKind(cfg) !== 'builtin'
+      : Boolean(cfg.ownerMid) && canBackground(cfg, w));
     const parts = decideParts(cfg);
+    parts.recommend = ways.length > 0;
     const maxComments = parts.comments;
     if (!maxComments && !ways.length && !parts.likes && !parts.favs && !parts.post) { rec.ok = true; return rec; }
 
     const material = items.map((x, i) => `【${i + 1}】${x.title} —— ${x.author ?? ''}\n${x.note ?? ''}`).join('\n\n');
     const sys = decideSystem(cfg, parts) + (maxComments || parts.post ? promptLine(emoteGuide(cfg, { forTool: false })) : '');
-    const dec = parseDecision(await ask({ system: sys, user: `${material}\n\n（逛的过程：${clip(r.text, 1500)}）`, maxTokens: 700 }), items.length);
+    task.phase = '生成互动决策';
+    const dec = parseDecision(await ask({ system: sys, user: items.every((x) => x.note) ? material : `${material}\n\n（逛的过程：${clip(r.text, 1500)}）`, maxTokens: 700 }), items.length);
+    signal.throwIfAborted();
+    task.phase = '执行允许的互动';
     const comments = dec.comments.slice(0, maxComments);
     const rec2 = ways.length ? dec.recommend : null;
 
@@ -220,8 +248,9 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
       const cur = byVideo.get(rec2.i);
       byVideo.set(rec2.i, { text: cur ? cur.text : (rec2.comment || rec2.why), mention: true });
     }
-    const opt = { cfg, client, via: 'background' };
+    const opt = { cfg, client, via: 'background', signal };
     for (const [i, c] of byVideo) {
+      signal.throwIfAborted();
       const x = items[i - 1];
       try {
         const tidy = tidyEmotes(c.text, cfg).text;   // 去掉不能用的表情
@@ -240,6 +269,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
     const target = (x, v, extra = {}) => ({ bvid: x.bvid, title: x.title, oid: String(v.aid), url: `https://www.bilibili.com/video/${x.bvid}`, ...extra });
     rec.likes = []; rec.favs = [];
     for (const i of likes) {
+      signal.throwIfAborted();
       const x = items[i - 1];
       try {
         const v = await viewOf(x);
@@ -251,6 +281,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
       } catch (e) { rec.likes.push({ bvid: x.bvid, title: x.title, status: 'failed', result: clip(e?.message ?? e, 120) }); }
     }
     for (const f of favs) {
+      signal.throwIfAborted();
       const x = items[f.i - 1];
       const why = clip(f.why.replace(/\s+/g, ' '), 60);
       try {
@@ -262,6 +293,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
         rec.favs.push({ bvid: x.bvid, title: x.title, why, status: res.status, result: clip(res.text, 120) });
       } catch (e) { rec.favs.push({ bvid: x.bvid, title: x.title, why, status: 'failed', result: clip(e?.message ?? e, 120) }); }
     }
+    signal.throwIfAborted();
     if (post) {
       const x = items[post.i - 1];
       try {
@@ -275,6 +307,8 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
     }
     for (const c of rec.comments) if (c.status === 'draft') drafts.push({ id: c.draftId, preview: `在《${clip(c.title, 30)}》下评论：${clip(c.text, 60)}` });
 
+    signal.throwIfAborted();
+    task.phase = '转达推荐和草稿';
     if (rec2) {
       const x = items[rec2.i - 1];
       const url = `https://www.bilibili.com/video/${x.bvid}`;
@@ -289,6 +323,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
           } catch (e) { rec.recommend.ways.dm = `failed：${clip(e?.message ?? e, 80)}`; }
         }
       }
+      signal.throwIfAborted();
       if (ways.includes('notify')) {
         if (gateKind(cfg) === 'builtin') rec.recommend.ways.notify = 'no-gate';
         else {
@@ -298,6 +333,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
       }
     }
     // 「先问主人」的草稿：后台没人问主人，经门卫转达一句（主人在 QQ 里回一句「可以」，她就 bili_confirm）；没有门卫就留在「待同意」
+    signal.throwIfAborted();
     if (drafts.length) {
       rec.drafts = { ids: drafts.map((x) => x.id), notify: 'no-gate' };
       if (gateKind(cfg) !== 'builtin') {
@@ -311,20 +347,23 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
     rec.error = clip(e?.message ?? e, 200);
     return rec;
   } finally {
+    task.finish();
+    if (signal.aborted) { rec.cancelled = true; rec.ok = false; rec.error = '已取消本轮任务'; }
+    if (ask?.usage) rec.tokens = { ...ask.usage, model: ask.target.provider + '/' + ask.target.model };
     running = false;
   }
 }
 
 /** 每分钟看一眼：开着、在时间段里、到点了就逛一次。 */
 export async function pollAutoSurf({ cfg = loadConfig(), ask, log = () => {}, now = Date.now(), file = AUTO_FILE } = {}) {
-  if (!cfg.autoSurfOn || running) return null;
+  if (!cfg.autoSurfOn || running || pausedTasks().has('auto')) return null;
   let st = ensurePlan(loadAuto(file), cfg, now);
   const slot = dueSlot(st, cfg, now);
   if (!slot) { saveAuto(st, file); return null; }
   st.done = [...st.done, slot];
   saveAuto(st, file);
   log(`自己逛：到点了（${new Date(slot).toLocaleTimeString()}），去逛一圈`);
-  const rec = await autoSurfOnce({ cfg, ask: ask?.(), log, now });
+  const rec = await autoSurfOnce({ cfg, ask: ask?.('auto'), log, now });
   st = loadAuto(file);
   st.runs = [rec, ...st.runs];
   saveAuto(st, file);
@@ -335,6 +374,7 @@ export async function pollAutoSurf({ cfg = loadConfig(), ask, log = () => {}, no
 /** 设置页「现在逛一次」：不占今天的次数。 */
 export async function autoSurfNow({ ask, log = () => {}, file = AUTO_FILE } = {}) {
   const rec = await autoSurfOnce({ ask, log, reason: 'manual' });
+  if (rec.busy || rec.paused) return rec;
   const st = loadAuto(file);
   st.runs = [rec, ...st.runs];
   saveAuto(st, file);

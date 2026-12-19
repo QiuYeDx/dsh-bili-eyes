@@ -6,7 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import QRCode from 'qrcode';
+import { videoQueue, cancelVideo } from './video-jobs.js';
+import { usageReport } from './model-usage.js';
 import { BiliClient } from './bili-api.js';
+import { resetResultIndex } from './result-cache.js';
+import { cachePath, clearDir, dirStats } from './cache-dirs.js';
 import { loadConfig, saveConfig, invalidFields, DEFAULTS, FIELDS, CONFIG_FILE, DATA_DIR, DSH_HOME, PERM_ROWS, AUDIENCES, MODE_TEXT, permFor, ASK_PRESETS } from './config.js';
 import { loadCredential, saveCredential, removeCredential, qrGenerate, qrPoll } from './credential.js';
 import { readHistory, clearHistory } from './history.js';
@@ -16,12 +20,14 @@ import { NetError } from './net.js';
 import { feed } from './feed.js';
 import { surf } from './surf.js';
 import { loadTrails } from './surf-agent.js';
-import { loadAuto, ensurePlan, autoSurfNow } from './auto-surf.js';
-import { loadInbox, saveInbox, markItems } from './inbox.js';
-import { pollInbox, ownerName, writeClient } from './interact.js';
-import { loadDrafts, readAudit, todayCounts, confirm, deleteSent, deletedIds, visibleIds, recheckHidden, ownFollows, ownerUnfollow, recheckFollows, ownFavs, ownerUnfav, KIND_TEXT, ActError, sleep } from './act.js';
+import { taskCenter } from './task-center.js';
+import { taskControl, pausedTasks } from './task-state.js';
+import { loadAuto, savedPlan, autoSurfNow } from './auto-surf.js';
+import { loadInbox, markStored } from './inbox.js';
+import { pollInbox, ownerName, writeClient, handleDraft } from './interact.js';
+import { loadDrafts, readAudit, todayCounts, deleteSent, deletedIds, visibleIds, recheckHidden, ownFollows, ownerUnfollow, recheckFollows, ownFavs, ownerUnfav, KIND_TEXT, ActError, sleep } from './act.js';
 import { sessionContext, gateKind, hello, recentJudgments } from './gate.js';
-import { ALL_TOOLS } from './tool-list.js';
+import { ALL_TOOLS, commentsName, toolsFor } from './tool-list.js';
 import { checkBridge } from './adapters/dsh-qq.js';
 import { loadEngine, saveEngine, engineLock, engineCount, ACTION_TEXT, CATS, NOTE_MAX } from './engine.js';
 import { pollGuard, videoList, togglePatch } from './guard.js';
@@ -64,31 +70,7 @@ function readBody(req, limit = 16384) {
 }
 
 // ── 小工具 ────────────────────────────────────────────────────────────────
-/** 目录总大小（最多数 20000 个文件，够用且不会卡住）。 */
-export function dirStats(dir) {
-  let bytes = 0; let files = 0;
-  const walk = (d) => {
-    let list;
-    try { list = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
-    for (const e of list) {
-      if (files >= 20000) return;
-      const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
-      else { try { bytes += fs.statSync(p).size; files += 1; } catch { /* 忽略 */ } }
-    }
-  };
-  if (dir && fs.existsSync(dir)) walk(dir);
-  return { dir, bytes, files };
-}
-
-/** 清理目录内容：只清这几个插件自己的目录，而且拒绝盘符根目录这类过短的路径。 */
-export function clearDir(dir) {
-  const abs = path.resolve(dir);
-  if (abs.split(/[\\/]/).filter(Boolean).length < 2) throw new Error(`路径太短，不清理：${abs}`);
-  const before = dirStats(abs);
-  if (fs.existsSync(abs)) for (const e of fs.readdirSync(abs)) fs.rmSync(path.join(abs, e), { recursive: true, force: true });
-  return before;
-}
+export { clearDir, dirStats };
 
 function checkWritableDir(dir) {
   try {
@@ -96,7 +78,7 @@ function checkWritableDir(dir) {
     const existed = fs.existsSync(dir);
     fs.mkdirSync(dir, { recursive: true });
     const probe = path.join(dir, `.write-test-${process.pid}`);
-    fs.writeFileSync(probe, 'ok');
+    fs.writeFileSync(probe, 'ok', { flag: 'wx' });
     fs.rmSync(probe, { force: true });
     return { ok: true, existed };
   } catch (e) {
@@ -136,6 +118,7 @@ async function loginInfo(force = false) {
   else {
     try {
       const nav = await new BiliClient({ cookies: cred.cookies }).nav();
+      if (typeof nav.isLogin !== 'boolean') throw new Error('登录状态返回格式异常');
       value = nav.isLogin
         ? { state: 'ok', uname: nav.uname ?? cred.uname ?? '', mid: nav.mid ?? cred.mid ?? 0, vip: Boolean(nav.vipStatus), level: nav.level_info?.current_level ?? null, savedAt: cred.savedAt ?? '' }
         : { state: 'expired', uname: cred.uname ?? '', savedAt: cred.savedAt ?? '' };
@@ -154,7 +137,7 @@ function bridgeChecks(cfg, judged) {
   if (Date.now() - bridgeScan.at > 600_000) bridgeScan = { at: Date.now(), dirs: findBridgeDirs(path.join(DSH_HOME, 'sessions'), judged.map((j) => j.cwd)) };
   const dirs = [...bridgeScan.dirs];
   if (cfg.qqBridgeDir && !dirs.some((d) => path.resolve(d).toLowerCase() === path.resolve(cfg.qqBridgeDir).toLowerCase())) dirs.unshift(cfg.qqBridgeDir);
-  return dirs.map((d) => { try { return patchCheck(d, cfg.qqBridgeDir); } catch { return null; } }).filter(Boolean);
+  return dirs.map((d) => { try { return patchCheck(d, cfg.qqBridgeDir, patchStatus(d, toolsFor(cfg))); } catch { return null; } }).filter(Boolean);
 }
 
 // 扫码登录：二维码的 key 只留在服务端，界面只拿到图片
@@ -165,11 +148,12 @@ const dataUrl = (buf) => `data:image/png;base64,${Buffer.from(buf).toString('bas
 // ── 视图 ──────────────────────────────────────────────────────────────────
 function cacheInfo(cfg) {
   return {
-    results: dirStats(RESULT_CACHE),
-    storyboard: cfg.cacheDir ? dirStats(cfg.cacheDir) : { dir: '', bytes: 0, files: 0 },
-    media: cfg.mediaDir ? dirStats(cfg.mediaDir) : { dir: '', bytes: 0, files: 0 },
+    results: dirStats(RESULT_CACHE, 'results'),
+    storyboard: cfg.cacheDir ? dirStats(CACHE_DIRS.storyboard(cfg), 'storyboard') : { dir: '', bytes: 0, files: 0 },
+    media: cfg.mediaDir ? dirStats(CACHE_DIRS.media(cfg), 'media') : { dir: '', bytes: 0, files: 0 },
     mediaMaxMb: cfg.mediaMaxMb,
     cacheHours: cfg.cacheHours,
+    resultCacheMb: cfg.resultCacheMb,
   };
 }
 
@@ -180,6 +164,9 @@ const pick = (q, k) => String(q.get(k) ?? '').trim();
 
 async function getView(view, ctx, q = new URLSearchParams()) {
   const cfg = loadConfig();
+  if (view === 'tasks') return taskCenter(cfg);
+  if (view === 'billing') return { report: usageReport(cfg, new Date(), true) };
+  if (view === 'videoQueue') return { items: videoQueue(), capacity: cfg.videoQueueMax };
   if (view === 'overview') {
     const bins = mediaBins(cfg);
     const [login, ytdlp, ffmpeg, ffprobe] = await Promise.all([loginInfo(), toolVersion('ytdlp', cfg.ytdlpPath), toolVersion('ffmpeg', bins.ffmpegPath === 'ffmpeg' ? '' : bins.ffmpegPath), toolVersion('ffprobe', bins.ffprobePath === 'ffprobe' ? '' : bins.ffprobePath)]);
@@ -190,21 +177,25 @@ async function getView(view, ctx, q = new URLSearchParams()) {
     const dl = installState();
     const onC = (p) => /^[a-z]:/i.test(p) && p[0].toLowerCase() === 'c';
     const registered = ctx.registered();
+    const active = ctx.commentsTool ?? commentsName(cfg);
+    const names = toolsFor({ commentsTool: active });
     const loginText = { ok: `B站已登录：${login.uname}`, expired: 'B站登录已过期', unknown: '暂时查不到 B站登录状态', none: 'B站没登录' }[login.state];
     return {
       version: PKG.version,
       login,
       usage: usage(cfg),
+      modelUsage: usageReport(cfg),
       cache: cacheInfo(cfg),
       checks: [
-        { id: 'tools', ok: registered, label: registered ? `${TOOL_NAMES.length} 个工具已注册：${TOOL_NAMES.join('、')}` : '工具没注册', hint: registered ? '' : (ctx.registerError?.() || '在 DSH 里启用 dsh-bili-eyes 后彻底重启 DSH') },
+        ...(active !== commentsName(cfg) ? [{ id: 'toolRestart', ok: false, label: '评论工具名已修改，等待重启', hint: '重启 DSH 后启用 ' + commentsName(cfg) + '。使用 dsh-qq 时请重新一键适配并重启桥接。' }] : []),
+        { id: 'tools', ok: registered, label: registered ? `${names.length} 个工具已注册：${names.join('、')}` : '工具没注册', hint: registered ? '' : (ctx.registerError?.() || '在 DSH 里启用 dsh-bili-eyes 后彻底重启 DSH') },
         { id: 'ytdlp', ok: ytdlp.ok, optional: true, label: ytdlp.ok ? `yt-dlp ${ytdlp.version}` : `没有 yt-dlp：${ytdlp.error}`, hint: ytdlp.ok ? '' : '可选：插件自己能从 B站 下视频；装了 yt-dlp（winget install yt-dlp.yt-dlp）可以当后备' },
         { id: 'ffmpeg', ok: media, label: media ? `ffmpeg ${ffmpeg.version}，ffprobe ${ffprobe.version}` : `${ffmpeg.ok ? 'ffprobe' : 'ffmpeg'} 不可用：${(ffmpeg.ok ? ffprobe : ffmpeg).error}`, hint: media ? '' : '缺了它看不了画面，只有标题、简介、评论、字幕这些文字。点「下载」自动装到 DSH 的工具目录（约 50 MB），或者自己装好后在「设置 → 存储」里指定', install: !media || dl.running ? dl : null },
         { id: 'login', ok: login.state === 'ok', optional: true, label: login.state === 'ok' && login.level != null ? `${loginText}（LV${login.level}）` : loginText, hint: login.state === 'ok' ? (login.level === 0 ? 'LV0 不能发评论：去 B站 App 答题转正' : '') : '可选：不登录也能看视频；登录后才有 AI 字幕、AI 总结、1080P 放大、个性化推荐、关注动态、收件箱和写操作（建议用小号）' },
         { id: 'owner', ok: cfg.ownerMid > 0, optional: true, label: cfg.ownerMid > 0 ? `主人 UID：${cfg.ownerMid}` : '没设置主人的 B站 UID', hint: cfg.ownerMid > 0 ? '' : '可选：设置后她才能 @ 主人、私信主人、转达主人的私信（「互动 → 设置」）' },
         { id: 'gate', ok: true, optional: gk === 'builtin', label: { service: '门卫：桥接插件提供', 'dsh-qq': `门卫：dsh-qq 桥接（${cfg.qqBridgeDir}）`, http: `门卫：${cfg.gateUrl}`, builtin: '门卫：内置（按会话的 agentPreset / 工作目录判断）' }[gk], hint: (gk === 'builtin' ? '内置门卫只是推断：本机会话「先问主人」时弹 DSH 审批卡片；桥接会话只能起草、在「互动 → 待同意」里同意；收件箱没处转达。接 QQ 等桥接时最好让桥接提供门卫（docs/门卫协议.md）。' : '') + (judged.length ? ` 最近的会话：${judged.slice(0, 4).map((j) => `${j.label}${j.trusted ? '✓' : '✗'}`).join('，')}` : '') },
         ...bridgeChecks(cfg, judged),
-        { id: 'inbox', ok: cfg.inboxOn, optional: true, label: cfg.inboxOn ? `收件箱：每 ${cfg.inboxIntervalSeconds} 秒查一次${cfg.inboxQuiet ? `，${cfg.inboxQuiet} 不查` : ''}` : '收件箱没开', hint: cfg.inboxOn ? (gk === 'builtin' ? '没接门卫：新消息不会主动转达，她下次用 B站工具时会提一句' : '') : '可选：在「收件箱 → 设置」里打开后，别人回复、@、私信会转达给她' },
+        { id: 'inbox', ok: cfg.inboxOn, optional: true, label: cfg.inboxOn ? `收件箱：每 ${cfg.inboxIntervalSeconds} 秒查一次${cfg.inboxQuiet ? `，${cfg.inboxQuiet} 不查` : ''}` : '收件箱没开', hint: cfg.inboxOn ? (gk === 'builtin' ? '没接门卫：新消息只在收件箱中显示' : '') : '可选：在「收件箱 → 设置」里打开后，别人回复、@、私信会转达给她' },
         { id: 'disk', ok: !onC(mediaDirOf(cfg)), optional: true, label: `下载的视频放在 ${mediaDirOf(cfg)}`, hint: onC(mediaDirOf(cfg)) ? '在系统盘：视频多了占地方，可以在「设置 → 存储」换到别的盘' : '' },
         ...(registered && emoteStale(cfg, loadStickers().list) && !ctx.refreshTools?.() ? [{ id: 'emote', ok: false, optional: true, label: '表情设置改过了，但她的工具说明没更新上', hint: '平时改了马上就会更新；这次没更新上（看 DSH 日志里的「更新评论工具的说明失败」）。重启 DSH 就好。不能用的表情已经不让用了' }] : []),
         { id: 'asr', ok: asr.ok, optional: true, label: asr.ok ? `语音识别：${asr.baseUrl}${asr.model ? `（${asr.model}）` : ''}${asr.managed ? '，用到时自动拉起' : ''}` : '没配置语音识别', hint: asr.ok ? '' : '可选：没有字幕的视频就没有台词。在「设置 → 语音识别」里配：硅基流动填个 API Key 就行，也可以用本机服务' },
@@ -212,10 +203,11 @@ async function getView(view, ctx, q = new URLSearchParams()) {
       todo: (() => {
         const drafts = loadDrafts().list.filter((x) => x.status === 'pending' && Date.now() - x.createdAt <= cfg.draftMinutes * 60_000).length;
         const inbox = loadInbox().items.filter((x) => x.status === 'new' || x.status === 'notified').length;
-        const auto = cfg.autoSurfOn ? ensurePlan(loadAuto(), cfg, Date.now()) : null;
-        const next = auto ? auto.slots.find((t) => !auto.done.includes(t) && t > Date.now()) ?? null : null;
+        const paused = pausedTasks();
+        const auto = cfg.autoSurfOn ? savedPlan(loadAuto(), cfg) : null;
+        const next = auto ? auto.slots.find((t) => !auto.done.includes(t)) ?? null : null;
         const counts = todayCounts(readAudit(500));
-        return { drafts, inbox, inboxOn: cfg.inboxOn, autoSurf: { on: cfg.autoSurfOn, next }, writes: Object.entries(counts).filter(([k]) => k !== 'delete' && k !== 'visible').reduce((a, [, b]) => a + b, 0), counts };
+        return { drafts, inbox, inboxOn: cfg.inboxOn, paused: [...paused], autoSurf: { on: cfg.autoSurfOn, next, planned: !!auto?.plan }, writes: Object.entries(counts).filter(([k]) => k !== 'delete' && k !== 'visible').reduce((a, [, b]) => a + b, 0), counts };
       })(),
       configFile: CONFIG_FILE,
     };
@@ -255,11 +247,11 @@ async function getView(view, ctx, q = new URLSearchParams()) {
   if (view === 'cache') return { cache: cacheInfo(cfg) };
   if (view === 'asr') return asrView();
   if (view === 'autosurf') {
-    const st = cfg.autoSurfOn ? ensurePlan(loadAuto(), cfg, Date.now()) : loadAuto();
-    return { on: cfg.autoSurfOn, day: st.day, slots: cfg.autoSurfOn ? st.slots : [], done: st.done, runs: st.runs.slice(0, 15), gate: gateKind(cfg) !== 'builtin' };
+    const st = cfg.autoSurfOn ? savedPlan(loadAuto(), cfg) : loadAuto();
+    return { on: cfg.autoSurfOn, paused: pausedTasks().has('auto'), planned: !!st.plan, day: st.day, slots: cfg.autoSurfOn ? st.slots : [], done: st.done, runs: st.runs.slice(0, 15), gate: gateKind(cfg) !== 'builtin' };
   }
   // invalid：文件里现有的值超出范围的（手改过配置文件、或旧版本允许的值）；不挡保存，只在设置页提示
-  if (view === 'config') return { config: cfg, defaults: DEFAULTS, fields: FIELDS, configFile: CONFIG_FILE, askPresets: ASK_PRESETS, invalid: invalidFields(cfg) };
+  if (view === 'config') return { config: cfg, activeCommentsTool: ctx.commentsTool ?? commentsName(cfg), defaults: DEFAULTS, fields: FIELDS, configFile: CONFIG_FILE, askPresets: ASK_PRESETS, invalid: invalidFields(cfg) };
   if (view === 'emotes') { ctx.refreshTools?.(); return emoteView(cfg); }
   // 「谁叫的」靠门卫认人：现在的门卫能不能给消息记录（recentMessages，协议 v2）
   if (view === 'askGate') {
@@ -273,7 +265,7 @@ async function getView(view, ctx, q = new URLSearchParams()) {
     const isOpen = (x) => x.status === 'new' || x.status === 'notified';
     const all = [...st.items].reverse().filter((x) => (x.at ?? 0) >= from && (status !== 'open' || isOpen(x)));
     const limit = limitOf(q);
-    return { items: all.slice(0, limit), total: all.length, open: st.items.filter(isOpen).length, lastCheck: st.lastCheck, lastError: st.lastError, started: Boolean(st.baseline), on: cfg.inboxOn, gate: gateKind(cfg) !== 'builtin' };
+    return { items: all.slice(0, limit), total: all.length, open: st.items.filter(isOpen).length, reports: loadEngine().pendingReport.length, scans: Object.keys(st.baseline?.scans ?? {}).length, lastCheck: st.lastCheck, lastError: st.lastError, started: Boolean(st.baseline), on: cfg.inboxOn, gate: gateKind(cfg) !== 'builtin' };
   }
   if (view === 'guard') {
     const st = loadEngine();
@@ -293,6 +285,8 @@ async function getView(view, ctx, q = new URLSearchParams()) {
       lastPoll: st.guard.lastPoll,
       lastError: st.guard.lastError,
       pending: st.guard.pending.length,
+      scans: Object.keys(st.guard.scans).length,
+      reports: st.pendingReport.length,
       today: engineCount(readAudit(2000)),
       perDay: cfg.engQuotaShared ? cfg.replyPerDay : cfg.engPerDay,
       items: all.slice(0, limit),
@@ -323,7 +317,7 @@ async function getView(view, ctx, q = new URLSearchParams()) {
       paused: cfg.writePaused,
       pausedUntil: drafts.pausedUntil > Date.now() ? drafts.pausedUntil : 0,
       pauseReason: drafts.pauseReason,
-      drafts: drafts.list.filter((d) => d.status === 'pending').map((d) => ({ ...d, expired: Date.now() - d.createdAt > cfg.draftMinutes * 60_000 })),
+      drafts: drafts.list.filter((d) => d.status === 'pending' || d.status === 'sending').map((d) => ({ ...d, expired: d.status === 'pending' && Date.now() - d.createdAt > cfg.draftMinutes * 60_000 })),
       kindText: KIND_TEXT,
       gate: gateKind(cfg) !== 'builtin',
     };
@@ -333,8 +327,8 @@ async function getView(view, ctx, q = new URLSearchParams()) {
 
 const CACHE_DIRS = {
   results: () => RESULT_CACHE,
-  storyboard: (cfg) => cfg.cacheDir,
-  media: (cfg) => cfg.mediaDir,
+  storyboard: (cfg) => cachePath(cfg.cacheDir, 'storyboard'),
+  media: (cfg) => cachePath(cfg.mediaDir, 'media'),
 };
 
 async function postAction(body, ctx) {
@@ -401,10 +395,13 @@ async function postAction(body, ctx) {
       removeCredential();
       resetLoginCache();
       return { login: await loginInfo(true) };
+    case 'taskControl': return taskControl(body);
+    case 'cancelVideo': return { cancelled: cancelVideo(body.id) };
     case 'clearCache': {
       const dir = CACHE_DIRS[body.which]?.(cfg);
       if (!dir) throw new Error(body.which in CACHE_DIRS ? '这个目录用的是默认位置，这里不清理' : '不认识的缓存');
-      return { cleared: clearDir(dir) };
+      if (body.which === 'results') resetResultIndex();
+      return { cleared: clearDir(dir, body.which) };
     }
     case 'clearHistory': clearHistory(); return {};
     case 'checkUpdate': return { update: await checkUpdate() };
@@ -423,7 +420,7 @@ async function postAction(body, ctx) {
         if (body.mode === 'find') r = await find({ query: body.query, order: body.order, duration: body.duration, limit: body.limit }, { source: 'ui' });
         else if (body.mode === 'zoom') r = await lookZoom({ url: body.url, from: Number(body.from), to: Number(body.to), cells: body.cells ? Number(body.cells) : undefined }, { source: 'ui' });
         else {
-          const args = { url: body.url, detail: body.detail === 'low' ? 'low' : 'med' };
+          const args = { url: body.url, boardMode: ['standard', 'auto', 'text'].includes(body.boardMode) ? body.boardMode : undefined, detail: body.detail === 'low' ? 'low' : 'med' };
           if (body.from !== '' && body.from != null) args.from = Number(body.from);
           if (body.to !== '' && body.to != null) args.to = Number(body.to);
           r = await look(args, { source: 'ui' });
@@ -440,8 +437,9 @@ async function postAction(body, ctx) {
     }
     case 'surf': {
       const t = Date.now();
-      const r = await surf({ direction: body.direction ?? '' }, { source: 'ui', ask: ctx.ask?.() ?? null });
-      return { text: r.text, items: r.items ?? [], ms: Date.now() - t, model: Boolean(ctx.ask?.()), mode: r.meta?.mode ?? 'quick', steps: r.meta?.steps ?? 0 };
+      const ask = ctx.ask?.('surf');
+      const r = await surf({ direction: body.direction ?? '' }, { source: 'ui', ask, commentsTool: ctx.commentsTool });
+      return { text: r.text, items: r.items ?? [], ms: Date.now() - t, model: Boolean(ask), tokens: ask?.usage, mode: r.meta?.mode ?? 'quick', steps: r.meta?.steps ?? 0 };
     }
     case 'inboxCheck': return pollInbox({ force: true, getAsk: ctx.ask, log: ctx.log });
     case 'guardNow': return pollGuard({ force: true, getAsk: ctx.ask, log: ctx.log });
@@ -457,11 +455,9 @@ async function postAction(body, ctx) {
       if (Array.from(text).length > NOTE_MAX) throw new InputError(`问答备忘最多 ${NOTE_MAX} 个字`);
       return engineLock(() => { const st = loadEngine(); if (text) st.notes[bvid] = text; else delete st.notes[bvid]; saveEngine(st); return { ok: true }; });
     }
-    case 'autoSurfNow': return { run: await autoSurfNow({ ask: ctx.ask?.() ?? null, log: ctx.log }) };
+    case 'autoSurfNow': return { run: await autoSurfNow({ ask: ctx.ask?.('auto') ?? null, log: ctx.log }) };
     case 'inboxMark': {
-      const st = loadInbox();
-      const n = markItems(st, body.ids, ['done', 'ignored', 'new'].includes(body.status) ? body.status : 'done');
-      saveInbox(st);
+      const n = await markStored(body.ids, ['done', 'ignored', 'new'].includes(body.status) ? body.status : 'done');
       return { changed: n };
     }
     case 'asrSave': return saveAsr({ mode: body.mode, baseUrl: body.baseUrl, model: body.model, key: body.key, language: body.language, start: body.start });
@@ -469,11 +465,11 @@ async function postAction(body, ctx) {
     case 'asrTest': return testAsr();
     case 'dshqqCheck': {
       if (!cfg.qqBridgeDir) throw new Error('还没填 dsh-qq 桥接目录（填好先保存）');
-      return { check: await checkBridge(cfg.qqBridgeDir), patches: patchStatus(cfg.qqBridgeDir) };
+      return { check: await checkBridge(cfg.qqBridgeDir), patches: patchStatus(cfg.qqBridgeDir, toolsFor(cfg)) };
     }
     case 'dshqqPatch': {
       if (!cfg.qqBridgeDir) throw new Error('还没填 dsh-qq 桥接目录（填好先保存）');
-      return { steps: applyPatches(cfg.qqBridgeDir, { revert: body.revert === true }) };
+      return { steps: applyPatches(cfg.qqBridgeDir, { revert: body.revert === true, tools: toolsFor(cfg) }) };
     }
     case 'gateTest': {
       if (gateKind(cfg) === 'builtin') throw new Error(cfg.gateMode === 'dsh-qq' ? '门卫来源选了 dsh-qq，但还没填桥接目录' : '现在用的是内置门卫（没填门卫地址，也没有桥接提供门卫服务）');
@@ -491,7 +487,7 @@ async function postAction(body, ctx) {
     case 'draft': {
       const decision = body.decision === 'drop' ? 'drop' : 'send';
       const client = decision === 'send' ? await writeClient(cfg) : null;
-      return confirm(Number(body.id), decision, { cfg, client, via: 'ui' });
+      return handleDraft(Number(body.id), decision, { cfg, client, via: 'ui' });
     }
     case 'recheck': return recheckHidden({ client: await writeClient(cfg) });
     case 'unfollow': return ownerUnfollow(Number(body.mid), { cfg, client: await writeClient(cfg) });
@@ -509,7 +505,7 @@ async function postAction(body, ctx) {
       return { total: list.length, done };
     }
     case 'recheckFollows': return recheckFollows({ client: await writeClient(cfg) });
-    case 'deleteSent': return deleteSent(String(body.id ?? ''), { client: await writeClient(cfg) });
+    case 'deleteSent': return deleteSent(String(body.id ?? ''), { cfg, client: await writeClient(cfg) });
     default: throw new Error(`不认识的操作：${body.action}`);
   }
 }
