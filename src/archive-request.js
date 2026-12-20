@@ -2,32 +2,6 @@ import { InputError, parseInput, resolveShort } from './url.js';
 
 const links = /https?:\/\/[^\s<>"'，。】）)！？、\u4e00-\u9fff]+/gi;
 const ids = /BV[0-9A-Za-z]{10}|\bav\d+/g;
-const plain = (text) => text.replace(links, ' ').replace(ids, ' ').replace(/【[^】]*】/g, '').normalize('NFKC').trim();
-const pagePattern = /第\s*([0-9零一二两三四五六七八九十百]+)\s*p|(?<!\d)p\s*(\d+)|([零一二两三四五六七八九十百]+)\s*p/gi;
-const qualityPattern = /(?<!\d)(360|480|720|1080|1440|2160)\s*p?(?!\d)|4k/gi;
-
-function pageNumber(s) {
-  if (/^\d+$/.test(s)) return Number(s);
-  const m = s.replace('两', '二').match(/^([一二三四五六七八九])?(十)?([一二三四五六七八九])?$/);
-  if (!m || (!m[2] && m[3])) throw new InputError('请用数字指定分 P，例如「下载第 12 P」');
-  const digit = (ch) => '零一二三四五六七八九'.indexOf(ch);
-  return m[2] ? 10 * (m[1] ? digit(m[1]) : 1) + (m[3] ? digit(m[3]) : 0) : digit(m[1]);
-}
-
-export function archiveIntent(text) {
-  const t = plain(text).replace(/^(?:大肥鱼|小鲸鱼)[,\s]*/, '').replace(/(?:下载|保存|下|存)(?:好了|完了?)(?:就|再)?(?:告诉我|通知我|叫我)(?:一声)?[!。~]*$/, '');
-  if (/^(?:请|帮我|麻烦|把|先|这个|刚才的|刚才那个|视频|\s)*(?:取消下载|停止下载|取消保存|别下了|不(?:要|用)下了|别存了|不用存了|取消任务)(?:\s*#?[a-f\d]{8})?\s*[吧啊呀啦。!]*$/i.test(t)) return 'cancel';
-  const query = t.replace(/#?[a-f\d]{8}\b/gi, '').replace(/[\s,。!？?~]+/g, '')
-    .replace(/^(?:请|帮我|给我|麻烦|查一下|查询|查|看看|看下|看一下|刚才|这个|那个|本群|视频|的|现在)*/, '');
-  if (/^(?:进度|任务状态|下载(?:的)?(?:进度|状态|任务|到哪|多少|怎么样|得怎么样)|下(?:载)?(?:好|完|到哪)|保存好|存好|下得怎么样|下的怎么样)(?:了|没|有|吗|么|呢|啦|啊|呀|怎么样|如何)*$/.test(query)) return 'status';
-  // 只接受明确的动作和修饰语。咨询、引用他人说法、未知宾语不能凭一个「下载」授权。
-  const command = t.replace(/(?:不用|不要|别|无需)(?:先)?看(?:视频)?了?/g, '')
-    .replace(pagePattern, '').replace(qualityPattern, '').replace(/\d+\s*p/gi, '').replace(/[\s,。!、~]+/g, '');
-  if (/下载链接|保存链接|存到B站|保存到B站/i.test(command)) return '';
-  if (!/下载|帮我下|下到|下下来|保存|存电脑|存到|存一下|存下来|存个|存这|存档|帮我存|备份|直接存/.test(command)) return '';
-  const rest = command.replace(/大肥鱼|小鲸鱼|麻烦|请|帮我|给我|替我|一下|顺便|先|接着|然后|直接|再|把|也|就|只要|只|你|我|刚才|刚刚|上面|上一|这个|这条|这部|这段|这一个|那个|那条|链接|分享|发给|给你|卡片|视频|哔哩哔哩|B站|看完|看看|看一看|下载|保存|备份|存档|存|下来|下|到|电脑|本地|里|上|高清|原画|最高画质|画质|个|的|吧|啊|呀|哦|啦/gi, '');
-  return rest ? '' : 'save';
-}
 
 export function videoSources(text, cards = []) {
   const candidates = [...(text.match(links) ?? []), ...cards, ...(text.replace(links, ' ').match(ids) ?? [])];
@@ -36,53 +10,85 @@ export function videoSources(text, cards = []) {
   }))];
 }
 
-function options(text) {
-  const t = plain(text);
-  const pages = [];
-  const rest = t.replace(pagePattern, (_, first, second, third) => {
-    pages.push(pageNumber(first ?? second ?? third));
-    return ' ';
-  });
-  const qualities = [...rest.matchAll(qualityPattern)].map((m) => Number(m[1] ?? 2160));
-  for (const m of rest.replace(qualityPattern, '').matchAll(/(\d+)\s*p/gi)) pages.push(Number(m[1]));
-  if (new Set(qualities).size > 1) throw new InputError('请指定一个画质');
-  if (new Set(pages).size > 1 || /全部|整套|整部|都下|都存|所有|全集|批量/.test(t)) throw new InputError('一次只能保存一个分 P，请指定一条视频和分 P');
-  return { requestedPage: pages[0], exact: qualities[0] ?? null };
+// 模型根据对话选择操作、视频、分 P 和画质。这里只验证来源、会话与参数。
+// 不解析用户的自然语言，不让模型提供的 URL 直接进入下载器。
+const compact = (text) => String(text ?? '').normalize('NFKC').replace(/\s+/g, '');
+const take = (m) => m ? videoSources(m.text, m.cards) : [];
+
+// 群里有新发言时，仅允许定位最近一次主人明确 @ 她的原话。
+// 原话是消息定位依据，不要求出现特定词语。不能越过新分享、引用或另一条 @。
+export function requestIndex(messages, groupId, ownerText, now = Date.now()) {
+  const last = messages.length - 1;
+  const original = compact(ownerText);
+  if (!original || last < 0) return last;
+  const i = messages.findLastIndex((m) => (!groupId || m.isOwner) && compact(m.text) === original);
+  const req = messages[i];
+  if (!req || (groupId && !req.atSelf) || now - req.at > 30000 || messages.slice(i + 1).some((m) =>
+        m.mentions || m.reply || m.hasCard || m.otherMedia || take(m).length)) return last;
+  return i;
 }
 
-export function ownerRequest(history, action, now = Date.now()) {
+function sourceInfo(raw) {
+  const parsed = parseInput(raw, { strict: true });
+  const ref = parsed.kind === 'short' ? parsed.url : parsed.bvid ?? 'av' + parsed.aid;
+  const page = /^https?:/i.test(raw) ? parsed.page : undefined;
+  return { ref, page, raw };
+}
+
+function selectSource(sources, selection, requestedPage) {
+  const selected = selection ? sourceInfo(selection) : null;
+  let matches = [...new Set(sources)].map(sourceInfo);
+  if (selection) {
+    if (selected.page && requestedPage && selected.page !== requestedPage) throw new InputError('选中的链接与分 P 参数冲突');
+    const page = requestedPage ?? selected.page;
+    matches = matches.filter((c) => c.ref === selected.ref && (!page || !c.page || c.page === page));
+    if (!matches.length) throw new InputError('选中的视频与当前会话的分享不符。请核对原分享里的链接或编号，再用 url 重试。');
+  }
+  const unique = new Map(matches.map((c) => [c.ref + ':' + (c.page ?? ''), c]));
+  if (unique.size > 1) {
+    const refs = [...unique.values()].slice(-8).map((c) => c.ref + (c.page ? ' P' + c.page : ''));
+    throw new InputError('有多个候选（从早到晚）' + refs.join('、') + '。按对话选中一个，用 url 重试。确实无法区分时才问主人。');
+  }
+  if (!matches.length) throw new InputError('没有找到当前会话里的视频分享，请确认链接或卡片是否可读。');
+  return { sources: [matches[0].raw], requestedPage: requestedPage ?? selected?.page };
+}
+
+export function ownerRequest(history, action, now = Date.now(), args = {}) {
   const messages = history?.messages ?? [];
-  const req = messages.at(-1);
-  if (history.groupId && !req?.isOwner) throw new InputError('群里只有主人本人能下令，请主人再说一次');
-  if (history.groupId && req.mentions && !req.atSelf && !req.reply)
-    throw new InputError('这条消息没有 @ 我，请主人直接叫我');
-  if (!req?.id || !Number.isFinite(req.at) || now - req.at > 300000 || req.at > now + 5000 || archiveIntent(req.text) !== action)
-    throw new InputError('请主人在当前会话明确说要下载、查询或取消。不能用旧请求代替。');
-  const key = [history.owner, ...(history.groupId ? ['group', history.groupId] : []), req.id, req.at].join('/');
-  if (action !== 'save') {
-    if (req.hasCard || req.otherMedia || /https?:\/\//i.test(req.text) || videoSources(req.text, req.cards).length ||
-        (req.reply && !/#[a-f\d]{8}\b/i.test(req.text))) {
-      throw new InputError('请直接说下载进度或取消下载，指定任务时带上 #任务号');
+  const group = history?.groupId;
+  const index = requestIndex(messages, group, args.ownerText, now);
+  const req = messages[index];
+  if (group && !req?.isOwner) throw new InputError('群里只有主人本人能下令。如果被闲聊打断，请用 ownerText 定位主人刚才 @ 你的原话。');
+  if (group && req.mentions && !req.atSelf && !req.reply) throw new InputError('这条消息没有 @ 我，请主人直接叫我');
+  if (!req?.id || !Number.isFinite(req.at) || now - req.at > 300000 || req.at > now + 5000)
+    throw new InputError('不能用旧请求代替，请主人再说一次');
+  if (!req.text.trim()) throw new InputError('没有找到主人本人的明确请求，卡片标题不能作为指令');
+  const key = [history.owner, ...(group ? ['group', group] : []), req.id, req.at].join('/');
+  if (action !== 'save') return { key, text: req.text };
+
+  const requestedPage = args.page == null ? undefined : Number(args.page);
+  const exact = args.quality == null ? null : Number(args.quality);
+  if (requestedPage != null && (!Number.isSafeInteger(requestedPage) || requestedPage < 1)) throw new InputError('分 P 需要正整数');
+  if (exact != null && (!Number.isSafeInteger(exact) || exact < 1)) throw new InputError('清晰度需要正整数');
+  const prior = messages.slice(0, index).filter((m) => m.at <= req.at);
+  const recent = prior.filter((m) => req.at - m.at <= 300000);
+  const selection = String(args.url ?? '').trim();
+  const direct = take(req);
+  const quoted = req.reply ? take(prior.find((m) => m.id === req.reply && m.id !== req.id)) : [];
+  if (req.reply && !quoted.length && !direct.length && !selection)
+    throw new InputError('引用中没有可核实的同会话视频，请从当前会话选择实际分享的链接');
+  let sources = [...direct, ...quoted];
+  if (!sources.length && (req.hasCard || req.otherMedia || /https?:\/\//i.test(req.text)))
+    throw new InputError('没有找到这条消息中的 B 站视频，请确认链接或卡片是否可读');
+  if (!sources.length) {
+    const candidates = recent.filter((m) => take(m).length);
+    sources = candidates.flatMap(take);
+    if (!selection && group && candidates.some((m) => !m.isOwner)) {
+      const refs = sources.slice(-8).map((s) => sourceInfo(s).ref);
+      throw new InputError('候选包含群友分享的视频（从早到晚）' + refs.join('、') + '。请按主人意图用 url 选择，不必要求引用。');
     }
-    return { key, text: req.text };
   }
-  const take = (m) => m ? videoSources(m.text, m.cards) : [];
-  const sources = take(req);
-  if (req.reply) {
-    const target = messages.find((m) => m.id === req.reply && m.at <= req.at && m.id !== req.id);
-    const replied = take(target);
-    if (!replied.length) throw new InputError('引用中没有可核实的同会话视频，请补发视频链接和下载要求');
-    sources.push(...replied);
-  } else if (!sources.length && !req.hasCard && !req.otherMedia && !/https?:\/\//i.test(req.text)) {
-    const recent = messages.slice(0, -1).filter((m) => m.at >= req.at - 300000 && m.at <= req.at);
-    const choices = recent.filter((m) => history.groupId && !m.isOwner ? take(m).length :
-      m.hasCard || m.otherMedia || /https?:\/\//i.test(m.text) || take(m).length);
-    if (choices.length > 1) throw new InputError('最近有多个候选，请引用要下载的那条视频再说「下载这个」');
-    if (history.groupId && choices.length && !choices[0].isOwner) throw new InputError('请主人直接引用群友分享的视频说「下载这个」');
-    sources.push(...take(choices[0]));
-  }
-  if (!sources.length) throw new InputError('没有找到你分享的 B 站视频，请附上链接再说「下载这个」');
-  return { key, sources: [...new Set(sources)], ...options(req.text) };
+  return { key, ...selectSource(sources, selection, requestedPage), exact };
 }
 
 export async function archiveTarget({ sources, requestedPage, exact }, client, follow = resolveShort) {
@@ -108,6 +114,6 @@ export async function archiveTarget({ sources, requestedPage, exact }, client, f
     videos.push({ bvid: v.bvid, title: String(v.title ?? '').slice(0, 180), cid: p.cid, page, pages, exact,
       part: pages > 1 ? String(p.part ?? '').slice(0, 100) : '', duration: p.duration ?? v.duration });
   }
-  if (videos.some((v) => v.bvid !== videos[0].bvid || v.cid !== videos[0].cid)) throw new InputError('有多个不同视频，请只引用要保存的那一个');
+  if (videos.some((v) => v.bvid !== videos[0].bvid || v.cid !== videos[0].cid)) throw new InputError('有多个不同视频，请用 url 选中一个');
   return videos[0];
 }

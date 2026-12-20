@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { cut } from '../look.js';
-import { archiveIntent } from '../archive-request.js';
+import { requestIndex } from '../archive-request.js';
 
 const INBOX = { name: 'B站收件箱', marker: '【新消息】', fallback: '【B站收件箱】', base: [
   'B站小号的收件箱有新消息（见下面【新消息】，由 B站插件填写）。先调用 bili_inbox 看看待处理的。',
@@ -150,7 +150,7 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
 
   return {
     // 仅限存视频工具。会话和发言人分别核对，不能把整个群标成 trusted。
-    async archiveMessages(sessionId) {
+    async archiveMessages(sessionId, ownerText) {
       const s = settings();
       const key = archiveKey(sessionId);
       if (!key || !/^\d{5,12}$/.test(s.ownerQQ)) return null;
@@ -179,17 +179,7 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
           otherMedia: m.message.some((x) => ['video', 'image', 'forward', 'mface', 'file'].includes(x.type)) };
       };
       const messages = rows.map((m) => map(m)).filter(Boolean).sort((a, b) => a.at - b.at);
-      // 主人明确 @ 她后，允许短时间内夹杂普通闲聊。不能跨过其他指令、引用或新分享。
-      if (groupId && !messages.at(-1)?.isOwner) {
-        const i = messages.findLastIndex((m) => m.isOwner);
-        const request = messages[i];
-        if (request?.atSelf && Date.now() - request.at <= 30000 &&
-            messages.slice(i + 1).every((m) => !m.mentions && !m.reply && !m.hasCard && !m.otherMedia &&
-              !archiveIntent(m.text) && !/下载|帮我下|保存|存到|存一下|下完|下好|进度|状态|取消|停止|别下|大肥鱼|小鲸鱼|https?:|BV\w{10}|\bav\d+/i.test(m.text))) {
-          messages.length = i + 1;
-        }
-      }
-      const last = messages.at(-1);
+      const last = messages[requestIndex(messages, groupId, ownerText)];
       const reply = last?.isOwner && last.reply;
       if (reply && /^-?\d+$/.test(reply) && !messages.some((m) => m.id === reply)) {
         const target = map(await oneBot(s, 'get_msg', { message_id: Number(reply) }).catch(() => null), true);

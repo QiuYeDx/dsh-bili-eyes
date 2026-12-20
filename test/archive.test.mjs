@@ -11,7 +11,7 @@ test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const { DEFAULTS, saveConfig } = await import('../src/config.js');
 const { makeApiFetch } = await import('../src/api.js');
 const { archiveName, archiveTracks, saveMedia, checkArchive } = await import('../src/archive-media.js');
-const { archiveIntent, ownerRequest, archiveTarget } = await import('../src/archive-request.js');
+const { ownerRequest, archiveTarget } = await import('../src/archive-request.js');
 const { dshQqGate } = await import('../src/adapters/dsh-qq.js');
 const { createArchive } = await import('../src/archive.js');
 const owner = '123456';
@@ -25,49 +25,66 @@ const ask = (...messages) => ownerRequest({ owner, messages }, 'save', now);
 const video = { title: '秋夜', bvid, cid: 33, page: 1, pages: 1, duration: 2 };
 const client = { ensureBuvid: async () => {}, view: async () => video };
 
-test('明确下载、仅分享、追问、拒绝及图片命令分开', () => {
-  for (const t of ['这个帮我下载到电脑', '不用看，直接存下来', '这个帮我下个高清的，不用看', '看看，顺便帮我保存', '帮我下到电脑，第二 P']) assert.equal(archiveIntent(t), 'save', t);
-  for (const t of ['这个能下载吗', '刚才下载好了吗', '不要下载', '不要帮我下载', '取消下载', '下载封面', '帮我保存图片', '【教你下载视频】' + url, '我已经下载过了', '你先看看']) assert.notEqual(archiveIntent(t), 'save', t);
-  assert.equal(archiveIntent('不用下了'), 'cancel');
-  for (const text of ['你到哪了', '项目进度怎么样', '不用查下载进度', '别把进度发出来', '我没问下载好了吗']) {
-    assert.notEqual(archiveIntent(text), 'status', text);
+test('模型指定动作和目标，插件不按主人说话的关键词重复判意图', () => {
+  for (const text of ['把这个下载一些', '替我把前面那段塞电脑里，回家慢慢看', '留个本地副本', 'こっちをパソコンに残して', 'keep this one for me']) {
+    assert.deepEqual(ask(share, request(text)).sources, [url]);
   }
-  for (const text of ['下载好了吗', '大肥鱼，查一下本群下载进度', '刚才那个视频下好了没', '查进度 #abcd1234', '下载到哪了？']) {
-    assert.equal(archiveIntent(text), 'status', text);
-  }
-  assert.equal(archiveIntent('帮我下载一下，下载好了告诉我'), 'save');
-  assert.equal(archiveIntent('这个存电脑，不用看了'), 'save');
-  for (const text of ['别取消下载', '不要把刚才那个取消下载', '我没说取消下载', '看到“取消下载”了吗', '下载按钮在哪', '为什么下载这么慢', '下载链接', '下载要多久', '我想知道下载情况', '存到B站收藏夹']) {
-    assert.ok(!['save', 'cancel'].includes(archiveIntent(text)), text);
-  }
-  for (const text of ['帮我下载 1080P', '刚才那个帮我存一下', '大肥鱼，帮我把这个视频下载到电脑吧', '不用看，直接存', '请帮我下载我分享给你的B站视频']) {
-    assert.equal(archiveIntent(text), 'save', text);
-  }
+  const chosen = ownerRequest({ owner, messages: [share, request('我想要开头那一节，清楚点')] },
+    'save', now, { url: bvid, page: 1, quality: 1080 });
+  assert.equal(chosen.requestedPage, 1);
+  assert.equal(chosen.exact, 1080);
+  assert.equal(ownerRequest({ owner, messages: [share, request('第二段留给我')] }, 'save', now, { url: url + '?p=2' }).requestedPage, 2);
+  assert.deepEqual(chosen.sources, [url]);
+  for (const args of [{ page: -1 }, { page: 1.1 }, { quality: -5 }])
+    assert.throws(() => ownerRequest({ owner, messages: [share, request('就它')] }, 'save', now, args), /正整数/);
+  assert.throws(() => ask(share), /主人本人/);
+  assert.throws(() => ask(share, request('给我留着', { at: now - 360000 })), /旧请求/);
+  assert.throws(() => ask(share, request('给我留着', { reply: '4' })), /引用/);
+  assert.throws(() => ask(share, request('就它', { otherMedia: true })), /没有找到/);
+  assert.throws(() => ask(share, request('就它', { hasCard: true })), /没有找到/);
 });
 
-test('两位中文分 P、全角数字和画质不会串号，多个画质或多个分 P 要先确认', () => {
-  const parse = (t) => ask(share, request('帮我下载' + t));
-  for (const [s, n] of [['第十二 P', 12], ['第十一P', 11], ['第 ３６０ P', 360], ['二十三P', 23], ['2P', 2], ['P 9', 9]]) {
-    const r = parse(s + ' 1080p');
-    assert.equal(r.requestedPage, n, s);
-    assert.equal(r.exact, 1080, s);
-  }
-  assert.throws(() => parse('第十二P 第十三P'), /一次/);
-  assert.throws(() => parse('720P 1080P'), /画质/);
-  assert.throws(() => parse('第一百二十P'), /数字/);
+test('多条分享时模型可指定其中一条，拒绝会话外地址，实际使用消息原始链接', () => {
+  const before = { ...share, isOwner: true, cards: [url + '?p=2&from=demo'] };
+  const other = { ...share, id: '3', isOwner: true, cards: ['https://b23.tv/AAAAA'] };
+  const history = { owner, groupId: '81', messages: [before, other, request('还是前面那个更好，留着吧', { isOwner: true })] };
+  const pick = (url) => ownerRequest(history, 'save', now, { url }).sources;
+  assert.throws(() => pick(), /多个候选/);
+  assert.deepEqual(pick(bvid), before.cards);
+  assert.deepEqual(pick(url + '?p=2'), before.cards);
+  assert.deepEqual(pick('https://b23.tv/AAAAA?share=abc'), other.cards);
+  for (const bad of [url + '?p=3', 'BV1SPaQ65Esg', 'https://example.invalid/abc', 'file:///tmp/x']) assert.throws(() => pick(bad));
+  history.messages.at(-1).reply = '1';
+  assert.deepEqual(pick(), before.cards);
+  assert.throws(() => pick(other.cards[0]), /不符/);
+  history.messages.at(-1).isOwner = false;
+  assert.throws(() => pick(bvid), /主人本人/);
 });
 
-test('卡片、单独补发、明确引用、多个候选及时间窗', () => {
-  assert.deepEqual(ask(share, request('帮我下到电脑，第二 P')).sources, [url]);
-  assert.equal(ask(share, request('下载第 2 P 1080p')).requestedPage, 2);
-  assert.equal(ask(share, request('下载第 2 P 1080p')).exact, 1080);
-  assert.throws(() => ask(share, request('下载这个', { reply: '4' })), /引用/);
-  const other = { ...share, id: '3', cards: ['https://b23.tv/AAAAA'] };
-  assert.throws(() => ask(share, other, request('下载这个')), /多个/);
-  assert.deepEqual(ask(share, other, request('下载这个', { reply: '1' })).sources, [url]);
-  assert.throws(() => ask(share, request('下载这个', { at: now - 360000 })), /旧请求/);
-  assert.throws(() => ask(share, request('下载这个', { otherMedia: true })), /没有找到/);
-  assert.throws(() => ask(share, request('下载这个', { hasCard: true })), /没有找到/);
+test('截图场景：连续消息和补字沿用原请求，模型重试只建一个任务', async () => {
+  const posted = { ...share, isOwner: true, cards: [], hasCard: false, text: url + '?spm_id_from=333.788&vd_source=demo' };
+  const cmd = request('把这个下载一些', { isOwner: true, atSelf: true, mentions: true, at: now - 1000 });
+  const fix = request('下', { isOwner: true, id: '3' });
+  const history = { groupId: '81', owner, messages: [posted, cmd] };
+  const args = { action: 'save', url: bvid, ownerText: cmd.text };
+  const original = ownerRequest(history, 'save', now);
+  assert.deepEqual(original.sources, [posted.text]);
+  assert.deepEqual(ownerRequest({ ...history, messages: [posted, cmd, fix] }, 'save', now, args), original);
+  assert.deepEqual(ownerRequest({ ...history, messages: [posted, cmd, fix] }, 'save', now).sources, original.sources);
+  let runs = 0;
+  const gate = () => ({ archiveMessages: async () => history });
+  const q = createArchive({ config: () => ({ ...cfg, archiveGroup: true, archiveNotify: false }), gate,
+    client: () => client, file: path.join(tmp, 'correction.json'), transfer: async () => {
+      runs++;
+      const dest = path.join(tmp, 'correction.mp4');
+      fs.writeFileSync(dest, 'abcd');
+      return { file: dest, bytes: 4, height: 1080 };
+    } });
+  assert.match(await q.qq(args, 'g'), /排队/);
+  history.messages.push(fix);
+  assert.match(await q.qq(args, 'g'), /已处理/);
+  await q.idle();
+  assert.equal(runs, 1);
 });
 
 test('真实适配器读取模拟私聊，过滤冒用消息和来自卡片标题的指令', async () => {
@@ -118,12 +135,13 @@ test('群指令使用真实会话、群号和发送者，群友卡片须主人�
     return Response.json({ status: 'ok', data: { messages } });
   };
   const gate = dshQqGate(groupCfg, { fetchImpl });
-  const read = async () => ownerRequest(await gate.archiveMessages('g'), 'save', now);
+  const read = async (ownerText, url) => ownerRequest(await gate.archiveMessages('g', ownerText), 'save', now, { ownerText, url });
   assert.equal(await gate.archiveMessages('pm2'), null);
   assert.equal((await gate.context({ sessionId: 'g' })).trusted, false);
   assert.deepEqual((await read()).sources, [url]);
   messages.push(msg(4, '88888', text('哈哈哈')));
-  assert.deepEqual((await read()).sources, [url], '明确 @ 她后有普通闲聊不打断');
+  assert.deepEqual((await read('帮我保存到电脑上')).sources, [url], '明确 @ 她后有普通闲聊不打断');
+  await assert.rejects(read('不存在的主人原话'), /主人本人/);
   messages.push(msg(5, '88888', at, text('看看这个')));
   await assert.rejects(read(), /主人本人/);
   messages.pop();
@@ -140,19 +158,22 @@ test('群指令使用真实会话、群号和发送者，群友卡片须主人�
   messages = [msg(1, owner, card), msg(2, '88888', { type: 'image', data: {} }), msg(3, owner, at, text('帮我下载'))];
   assert.deepEqual((await read()).sources, [url]);
   messages = [msg(1, owner, card), msg(2, '88888', text(url)), msg(3, owner, at, text('帮我下载'))];
-  await assert.rejects(read(), /多个候选/);
+  await assert.rejects(read(), /候选/);
   messages = [msg(1, owner, card), msg(2, owner, text('帮我下载')), msg(3, '88888', text('哈哈哈'))];
   await assert.rejects(read(), /主人本人/);
   messages = [msg(1, owner, card), { ...ask, time: Math.floor(now / 1000) - 90 }, msg(4, '88888', text('哈哈哈'))];
   await assert.rejects(read(), /主人本人/);
   messages = [msg(1, '88888', card), ask];
-  await assert.rejects(read(), /引用群友/);
+  await assert.rejects(read(), /群友分享/);
+  assert.deepEqual((await read(undefined, bvid)).sources, [url]);
   messages[1] = msg(2, owner, reply, at, text('下载这个'));
   assert.deepEqual((await read()).sources, [url]);
   quoted = { ...messages.shift(), group_id: 82 };
   await assert.rejects(read(), /同会话/);
   quoted.group_id = 81;
   assert.deepEqual((await read()).sources, [url]);
+  messages = [msg(2, owner, reply, at, text('把这个下载一些')), msg(3, owner, text('下')), msg(4, '88888', text('哈哈'))];
+  assert.deepEqual((await read('把这个下载一些')).sources, [url], '补字保留原指令的引用，允许后续群友普通闲聊');
   const snapshot = await gate.archiveMessages('g');
   const sessionFile = path.join(dir, 'state/sessions.json');
   const originalSessions = fs.readFileSync(sessionFile);
@@ -164,15 +185,6 @@ test('群指令使用真实会话、群号和发送者，群友卡片须主人�
   messages = [msg(1, owner, card), { ...ask, group_id: 82 }];
   await assert.rejects(read(), /明确/);
   assert.equal(await dshQqGate({ ...groupCfg, archiveGroup: false }, { fetchImpl }).archiveMessages('g'), null);
-});
-
-test('群内取消和查询不能把链接或引用当成任务号，群主人的新命令不能被旧命令替代', () => {
-  const req = (text, action, extra) => ownerRequest({ owner, groupId: '81', messages: [request(text, { isOwner: true, ...extra })] }, action);
-  assert.throws(() => req('取消下载 ' + bvid, 'cancel'), /任务号/);
-  assert.throws(() => req('取消下载 https://example.invalid/', 'cancel'), /任务号/);
-  assert.throws(() => req('不用下了', 'cancel', { reply: '12' }), /任务号/);
-  assert.throws(() => req('查进度', 'status', { hasCard: true }), /任务号/);
-  assert.equal(req('取消下载 #abcd1234', 'cancel', { reply: '12' }).text, '取消下载 #abcd1234');
 });
 
 test('群聊读取期间关闭权限或解析期间会话换绑，拒绝提交', async () => {
@@ -263,11 +275,9 @@ test('链接、短链与分 P 严格选择', async () => {
   await assert.rejects(target(url), /共 2/);
   await assert.rejects(target(url + '?p=2', 1), /不一致/);
   for (const p of ['0', '3', '-1', 'x', '1.2', '1&p=2']) await assert.rejects(target(url + '?p=' + p), /分 P/);
-  assert.equal(ask(request(url + '帮我下载第二P')).requestedPage, 2);
-  assert.equal(ask(request('下载 P360 ' + url)).requestedPage, 360);
-  await assert.rejects(archiveTarget(ask(request('下载 P2 ' + url + '?p=1')), multi), /不一致/);
-  await assert.rejects(archiveTarget(ask(request('下载 ' + url + '?p=2 ' + url + '?p=1')), multi), /多个不同/);
-  await assert.rejects(archiveTarget(ask(request('下载 ' + url + '?p=x')), multi), /参数无效/);
+  await assert.rejects(target(url + '?p=1', 2), /不一致/);
+  assert.throws(() => ask(request('下载 ' + url + '?p=2 ' + url + '?p=1')), /多个候选/);
+  assert.throws(() => ask(request('下载 ' + url + '?p=x')), /参数无效/);
 });
 
 test('存档画质与缓存策略分离，目录和文件名受限', () => {
@@ -418,7 +428,7 @@ test('QQ 查询与取消必须匹配私聊任务，不能靠模型指定别的�
   const id = q.snapshot().items[0].id.slice(0, 8);
   messages = [request('下载好了吗', { id: '3' })];
   assert.match(await q.qq({ action: 'status' }, 'pm'), new RegExp(id));
-  assert.doesNotMatch(await q.qq({ action: 'cancel' }, 'pm'), /已请求/);
+  assert.ok(q.snapshot().busy, '查询只读，不改变下载状态');
   messages = [request('取消下载 #' + (id === '10000000' ? '20000000' : '10000000'), { id: '4' })];
   assert.doesNotMatch(await q.qq({ action: 'cancel', id }, 'pm'), /已请求/);
   messages = [request('取消下载 #' + id, { id: '5' })];
