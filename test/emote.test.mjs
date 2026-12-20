@@ -284,6 +284,10 @@ test('设置改了不用重启：评论、私信、动态马上重新注册，�
       Object.assign(req, { method: 'POST', url: '/api/bili-eyes', headers: { host: 'localhost' } });
       handler(req, { writeHead(s) { this.s = s; }, end(b) { resolve({ status: this.s, body: JSON.parse(b) }); } });
     });
+    const denied = await post({ action: 'saveConfig', config: { archiveDir: tmp, archiveOn: true } });
+    assert.equal(denied.status, 400);
+    assert.match(denied.body.error, /主人认证/);
+    assert.equal((await post({ action: 'archive', operation: 'save', url: 'BV1xx411c7mD' })).status, 400);
     const r = await post({ action: 'saveConfig', config: { stickerOn: true } });
     assert.equal(r.status, 200);
     assert.equal(disposed, 3, '只重新注册评论、私信、动态');

@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { UA } from './bili-api.js';
-import { mediaBins, muxMp4, urlsOf } from './media.js';
+import { mediaBins, mediaDirOf, muxMp4, urlsOf } from './media.js';
 import { DATA_DIR, validateConfig } from './config.js';
 import { InputError } from './url.js';
 
@@ -35,17 +35,26 @@ export function archiveName(job) {
   return (Array.from(title).slice(0, 42).join('') + ' [' + job.bvid + ']' + part).trim() + '.mp4';
 }
 
+// 目录可能还未建立。检查已有的祖先，不能通过联接点进入缓存目录。
+function physicalPath(dir) {
+  let p = path.resolve(dir);
+  while (!fs.existsSync(p) && p !== path.dirname(p)) p = path.dirname(p);
+  return path.resolve(fs.realpathSync(p), path.relative(p, dir));
+}
+
 export function checkArchive(cfg) {
   if (!cfg.archiveOn || !cfg.archiveDir) throw new InputError('请先在 B站伙伴 → 设置 → 保存视频 中开启功能并指定目录');
   const errors = validateConfig(cfg, Object.keys(cfg).filter((k) => k.startsWith('archive')));
   if (errors.length) throw new InputError(errors[0]);
   const root = path.resolve(cfg.archiveDir);
   if (root === path.parse(root).root || /^[/\\]{2}/.test(cfg.archiveDir)) throw new InputError('请指定本机专用子目录');
-  for (const dir of [cfg.mediaDir, cfg.cacheDir, DATA_DIR].filter(Boolean)) {
-    const rel = path.relative(dir, root);
+  const real = physicalPath(root);
+  if (real === path.parse(real).root || /^[/\\]{2}/.test(real)) throw new InputError('请指定本机专用子目录');
+  for (const dir of [cfg.mediaDir || mediaDirOf(cfg), cfg.cacheDir, DATA_DIR].filter(Boolean)) {
+    const rel = path.relative(physicalPath(dir), real);
     if (!rel || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep))) throw new InputError('保存目录不能位于缓存或插件数据目录内');
   }
-  return root;
+  return real;
 }
 
 function free(dir, reserve, need) {
@@ -95,11 +104,13 @@ async function fetchTrack(track, file, signal, count, fetchImpl) {
 
 async function verify(file, cfg, signal, video, audio, duration) {
   const { stdout } = await exec(mediaBins(cfg).ffprobePath, ['-v', 'error', '-protocol_whitelist', 'file',
-    '-show_entries', 'stream=codec_type,width,height:format=duration', '-of', 'json', file], { signal, timeout: 30000, windowsHide: true });
+    '-show_entries', 'stream=codec_type,width,height,duration:format=duration', '-of', 'json', file], { signal, timeout: 30000, windowsHide: true });
   const { streams, format } = JSON.parse(stdout);
   const v = streams.find((s) => s.codec_type === 'video');
-  if (!v || side(v) !== side(video) || (audio && !streams.some((s) => s.codec_type === 'audio')) ||
-      !(Number(format.duration) > 0) || (duration && Math.abs(format.duration - duration) > Math.max(3, duration * 0.02)))
+  const a = streams.find((s) => s.codec_type === 'audio');
+  const expected = duration || Number(format.duration);
+  const matches = (s) => Number(s?.duration) > 0 && Math.abs(s.duration - expected) <= Math.min(3, Math.max(0.5, expected * 0.1));
+  if (!matches(format) || !matches(v) || side(v) !== side(video) || (audio && !matches(a)))
     throw new InputError('成品校验失败，画面、音轨或时长不符');
   return side(v);
 }
@@ -130,6 +141,10 @@ export function cleanWork(folder) {
 
 export async function saveMedia(job, cfg, { client, signal, update, fetchImpl = fetch }) {
   const root = checkArchive(cfg);
+  if (job.root && job.root !== root) throw new InputError('实际保存位置已改变，请重新提交');
+  signal.throwIfAborted();
+  await client.ensureBuvid?.();
+  signal.throwIfAborted();
   const dash = await client.playurl(job.bvid, job.cid);
   signal.throwIfAborted();
   const { video, audio } = archiveTracks(dash, Number(cfg.archiveQuality), job.exact);
@@ -143,7 +158,10 @@ export async function saveMedia(job, cfg, { client, signal, update, fetchImpl = 
   const day = new Date().toLocaleDateString('sv-SE');
   const folder = path.join(root, day);
   fs.mkdirSync(folder, { recursive: true });
-  if (!fs.lstatSync(folder).isDirectory() || path.dirname(fs.realpathSync(folder)) !== fs.realpathSync(root)) throw new InputError('日期目录异常');
+  const checkFolder = () => {
+    if (!fs.lstatSync(folder).isDirectory() || path.dirname(fs.realpathSync(folder)) !== root) throw new InputError('日期目录异常');
+  };
+  checkFolder();
   const work = path.join(root, '.bili-save-' + job.id);
   fs.mkdirSync(work);
   const tmp = path.join(work, 'out');
@@ -172,6 +190,7 @@ export async function saveMedia(job, cfg, { client, signal, update, fetchImpl = 
     const bytes = fs.statSync(tmp).size;
     if (!bytes || bytes > limit) throw new InputError('成品为空或超过单条上限');
     signal.throwIfAborted();
+    checkFolder();
     return { file: publish(tmp, folder, archiveName(job)), bytes, height: side(video) };
   } finally {
     try { cleanWork(work); } catch { /* 已发布的成品不受临时文件清理失败影响 */ }

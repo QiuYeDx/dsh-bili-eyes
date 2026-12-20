@@ -24,7 +24,8 @@ export function ArchiveCard({ data, toast, go, reload }) {
   return h(Card, { title: '保存到电脑', aside: h(Btn, { onClick: () => go('settings', 'archive') }, '保存设置'),
     desc: data.enabled ? '保存到 ' + data.directory + ' · 按日期归档，清缓存不会删除成品。' : '打开保存设置，选择目录并启用。支持主人 QQ 私聊和本机链接。' },
     data.error && h('div', { className: 'be-err' }, data.error),
-    data.enabled && h('div', { className: 'be-row' },
+    data.external && h('div', { className: 'be-faint' }, '另一实例正在下载，请在发起下载的任务中心操作。'),
+    data.enabled && !data.external && h('div', { className: 'be-row' },
       h('input', { className: 'be-input', style: { flex: '1 1 220px', minWidth: 0 }, placeholder: '粘贴 B 站视频链接、分享文字或 BV 号', 'aria-label': '视频地址',
         value: url, disabled: pending, onChange: (e) => setUrl(e.target.value) }),
       h('input', { className: 'be-input', style: { width: 100 }, type: 'number', min: 1, placeholder: '分 P 可选', 'aria-label': '分 P',
@@ -35,9 +36,9 @@ export function ArchiveCard({ data, toast, go, reload }) {
         h('strong', null, j.title + (j.pages > 1 ? ' · P' + j.page + ' ' + j.part : '')),
         h('div', { className: 'be-row' },
           h('span', { className: 'be-badge ' + (j.active ? 'brand' : j.file ? 'ok' : '') }, j.label),
-          j.active ? h(ConfirmBtn, { label: '取消', confirmLabel: '确认取消？', disabled: pending, onConfirm: () => run('cancel', j.id) })
+          j.active ? h(ConfirmBtn, { label: '取消', confirmLabel: '确认取消？', disabled: pending || data.external, onConfirm: () => run('cancel', j.id) })
             : j.file ? h(Btn, { onClick: () => copy(j.file) }, '复制路径')
-              : data.enabled && h(Btn, { disabled: pending, onClick: () => run('retry', j.id) }, '重试'))),
+              : data.enabled && h(Btn, { disabled: pending || data.external, onClick: () => run('retry', j.id) }, '重试'))),
       h('div', { className: 'be-faint' }, ['#' + j.id.slice(0, 8), when(j.at), j.height && j.height + 'p',
         j.bytes && (j.bytes / 1048576).toFixed(1) + ' MiB', j.notice === 'failed' && 'QQ 通知未送达'].filter(Boolean).join(' · ')),
       j.file && h('div', { style: { userSelect: 'text' } }, j.file),

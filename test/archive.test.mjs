@@ -29,6 +29,26 @@ test('明确下载、仅分享、追问、拒绝及图片命令分开', () => {
   for (const t of ['这个帮我下载到电脑', '不用看，直接存下来', '这个帮我下个高清的，不用看', '看看，顺便帮我保存', '帮我下到电脑，第二 P']) assert.equal(archiveIntent(t), 'save', t);
   for (const t of ['这个能下载吗', '刚才下载好了吗', '不要下载', '不要帮我下载', '取消下载', '下载封面', '帮我保存图片', '【教你下载视频】' + url, '我已经下载过了', '你先看看']) assert.notEqual(archiveIntent(t), 'save', t);
   assert.equal(archiveIntent('不用下了'), 'cancel');
+  assert.equal(archiveIntent('帮我下载一下，下载好了告诉我'), 'save');
+  assert.equal(archiveIntent('这个存电脑，不用看了'), 'save');
+  for (const text of ['别取消下载', '不要把刚才那个取消下载', '我没说取消下载', '看到“取消下载”了吗', '下载按钮在哪', '为什么下载这么慢', '下载链接', '下载要多久', '我想知道下载情况', '存到B站收藏夹']) {
+    assert.ok(!['save', 'cancel'].includes(archiveIntent(text)), text);
+  }
+  for (const text of ['帮我下载 1080P', '刚才那个帮我存一下', '大肥鱼，帮我把这个视频下载到电脑吧', '不用看，直接存', '请帮我下载我分享给你的B站视频']) {
+    assert.equal(archiveIntent(text), 'save', text);
+  }
+});
+
+test('两位中文分 P、全角数字和画质不会串号，多个画质或多个分 P 要先确认', () => {
+  const parse = (t) => ask(share, request('帮我下载' + t));
+  for (const [s, n] of [['第十二 P', 12], ['第十一P', 11], ['第 ３６０ P', 360], ['二十三P', 23], ['2P', 2], ['P 9', 9]]) {
+    const r = parse(s + ' 1080p');
+    assert.equal(r.requestedPage, n, s);
+    assert.equal(r.exact, 1080, s);
+  }
+  assert.throws(() => parse('第十二P 第十三P'), /一次/);
+  assert.throws(() => parse('720P 1080P'), /画质/);
+  assert.throws(() => parse('第一百二十P'), /数字/);
 });
 
 test('卡片、单独补发、明确引用、多个候选及时间窗', () => {
@@ -65,6 +85,9 @@ test('真实适配器读取模拟私聊，过滤冒用消息和来自卡片标�
   assert.deepEqual(ownerRequest(history, 'save').sources, [url]);
   assert.equal(await gate.archiveNotice('999', 'test'), false);
   assert.equal(calls, 1);
+  fs.writeFileSync(path.join(tmp, 'state/sessions.json'), JSON.stringify({ sessions: { ['private:' + owner]: 'pm', 'group:8': 'pm' } }));
+  assert.equal(await gate.archiveMessages('pm'), null);
+  assert.equal(calls, 1);
 });
 
 test('链接、短链与分 P 严格选择', async () => {
@@ -73,6 +96,9 @@ test('链接、短链与分 P 严格选择', async () => {
   assert.equal((await target(url + '?p=2')).cid, 2);
   assert.equal((await target(bvid, 1)).cid, 1);
   assert.equal((await archiveTarget({ sources: ['https://b23.tv/ABC123'] }, multi, async () => ({ page: 2, bvid }))).cid, 2);
+  const short = { sources: ['https://b23.tv/ABC123?p=2'] };
+  assert.equal((await archiveTarget(short, multi, async () => ({ bvid }))).cid, 2);
+  await assert.rejects(archiveTarget(short, multi, async () => ({ bvid, page: 1 })), /不一致/);
   await assert.rejects(target(url), /共 2/);
   await assert.rejects(target(url + '?p=2', 1), /不一致/);
   for (const p of ['0', '3', '-1', 'x', '1.2', '1&p=2']) await assert.rejects(target(url + '?p=' + p), /分 P/);
@@ -94,6 +120,14 @@ test('存档画质与缓存策略分离，目录和文件名受限', () => {
   assert.throws(() => checkArchive({ ...cfg, mediaDir: tmp }), /缓存/);
   assert.doesNotMatch(archiveName({ ...video, title: 'C:\\../<>?*"|' }), /[\\/:*?"<>|]/);
   assert.match(archiveName({ ...video, title: 'CON' }), /^_CON/);
+});
+
+test('不能经目录联接把成品存入缓存，包括尚未创建的子目录', () => {
+  const mediaDir = path.join(tmp, 'media');
+  const alias = path.join(tmp, 'alias');
+  fs.mkdirSync(mediaDir);
+  fs.symlinkSync(mediaDir, alias, 'junction');
+  assert.throws(() => checkArchive({ ...cfg, mediaDir, archiveDir: path.join(alias, 'videos') }), /缓存/);
 });
 
 test('队列串行、请求防重、取消、恢复、查重和通知失败独立', async () => {
@@ -120,15 +154,68 @@ test('队列串行、请求防重、取消、恢复、查重和通知失败独�
   assert.equal(q.snapshot().items[0].notice, 'failed');
   assert.match(await createArchive(opts).qq({ action: 'save' }, 'pm'), /已处理/);
   assert.match(await q.local({ operation: 'save', url }), /没有重复/);
+  const saved = q.snapshot().items[0].file;
+  fs.writeFileSync(saved, '1234');
+  const old = new Date(1000000000000);
+  fs.utimesSync(saved, old, old);
+  await q.local({ operation: 'save', url });
+  await q.idle();
+  assert.equal(runs, 2, '同名同体积的其他文件不能算成功命中');
   fs.unlinkSync(q.snapshot().items[0].file);
   await q.local({ operation: 'save', url });
   await q.idle();
-  assert.equal(runs, 2);
+  assert.equal(runs, 3);
   const records = JSON.parse(fs.readFileSync(file));
   records.jobs[0].state = 'merging';
   fs.writeFileSync(file, JSON.stringify(records));
   assert.equal(createArchive(opts).snapshot().items[0].state, 'interrupted');
+  assert.equal(JSON.parse(fs.readFileSync(file)).jobs[0].state, 'merging', '读取任务不能改动文件');
   assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /帮我下载这个|https:/);
+});
+
+test('预览和 DSH 共用目录时不清理对方的任务，停止后释放队列再恢复', async () => {
+  const file = path.join(tmp, 'shared.json');
+  const opts = { config: () => cfg, file, client: () => client,
+    transfer: async (_, _cfg, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))) };
+  const a = createArchive(opts), b = createArchive(opts);
+  await a.local({ operation: 'save', url });
+  const job = a.snapshot().items[0];
+  const work = path.join(cfg.archiveDir, '.bili-save-' + job.id);
+  fs.mkdirSync(work, { recursive: true });
+  fs.writeFileSync(path.join(work, 'out.v'), 'video');
+  assert.equal(b.snapshot().external, true);
+  assert.equal(b.snapshot().items[0].active, true);
+  await assert.rejects(b.local({ operation: 'save', url }), /另一实例/);
+  await assert.rejects(b.local({ operation: 'cancel', id: job.id }), /当前实例/);
+  assert.equal(fs.readFileSync(path.join(work, 'out.v'), 'utf8'), 'video');
+  a.stop();
+  await a.idle();
+  assert.equal(fs.existsSync(file + '.lock'), false);
+  const data = JSON.parse(fs.readFileSync(file));
+  data.jobs[0].state = 'downloading';
+  fs.writeFileSync(file, JSON.stringify(data));
+  assert.equal(b.snapshot().items[0].state, 'interrupted');
+  assert.ok(fs.existsSync(work));
+  await b.local({ operation: 'retry', id: job.id });
+  assert.equal(fs.existsSync(work), false);
+  b.stop();
+  await b.idle();
+});
+
+test('解析期间停用下载、更改路径或卸载插件，不能事后创建任务', async () => {
+  let live = cfg;
+  let finish;
+  const q = createArchive({ config: () => live, client: () => client, file: path.join(tmp, 'pending.json'),
+    resolve: () => new Promise((done) => { finish = () => done(video); }) });
+  for (const patch of [{ archiveOn: false }, { archiveDir: path.join(tmp, 'other') }, null]) {
+    live = cfg;
+    const pending = q.local({ operation: 'save', url });
+    if (patch) live = { ...cfg, ...patch };
+    else q.stop();
+    finish();
+    await assert.rejects(pending, /开启|改变|停止/);
+    assert.equal(q.snapshot().items.length, 0);
+  }
 });
 
 test('活动任务取消会中止传输，排队任务可取消且不会启动', async () => {
@@ -156,6 +243,8 @@ test('设置页 Fetch 接口支持读取任务和禁用时拒绝提交', async (
   assert.equal((await response.json()).archive.enabled, false);
   const r = await api(new Request(base, { method: 'POST', body: JSON.stringify({ action: 'archive', operation: 'save', url }) }));
   assert.match((await r.json()).error, /开启/);
+  const large = await api(new Request(base, { method: 'POST', body: 'x'.repeat(20000) }));
+  assert.match((await large.json()).error, /太大/);
   assert.throws(() => saveConfig({ archiveOn: true }), /保存目录/);
 });
 
@@ -191,9 +280,9 @@ test('非媒体域名、超出预估上限均不开始传输', async () => {
 
 const bins = ['ffmpeg', 'ffprobe'].every((bin) => spawnSync(bin, ['-version'], { windowsHide: true }).status === 0);
 test('真实 FFmpeg 合并两条本机轨道、验证音画、无覆盖落盘、超额清理', { skip: !bins && '需要 FFmpeg' }, async () => {
-  const make = (name, source, flags) => {
+  const make = (name, source, flags, seconds = '2') => {
     const file = path.join(tmp, name + '.mp4');
-    const r = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', source, '-t', '2', ...flags, file], { windowsHide: true });
+    const r = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', source, '-t', seconds, ...flags, file], { windowsHide: true });
     assert.equal(r.status, 0, String(r.stderr));
     return fs.readFileSync(file);
   };
@@ -209,6 +298,8 @@ test('真实 FFmpeg 合并两条本机轨道、验证音画、无覆盖落盘、
   assert.equal(first.height, 180);
   assert.notEqual(first.file, second.file);
   assert.ok(fs.statSync(first.file).size);
+  const short = make('short', 'sine=frequency=550', ['-c:a', 'aac'], '0.25');
+  await assert.rejects(saveMedia(job, cfg, { ...opts, fetchImpl: async (u) => new Response(u.pathname === '/v' ? v : short) }), /成品校验/);
   await assert.rejects(saveMedia(job, { ...cfg, archiveMaxMb: 1 }, { ...opts, fetchImpl: async () => new Response(Buffer.alloc(1048577)) }), /单条上限/);
   assert.equal(fs.existsSync(path.join(cfg.archiveDir, '.bili-save-fixture')), false);
 });

@@ -241,7 +241,8 @@ function mountApi(ctx, status) {
     ctx.inject(['webServer'], async (sub) => {
       const { makeApiHandler, API_ROUTE } = await import('./api.js');
       // 和 apply 一样：返回的函数在子插件卸载时调用
-      return sub.webServer.register({ kind: 'exact', path: API_ROUTE, handler: makeApiHandler(status) });
+      // 旧宿主的精确路由不经过 connection 的主人认证，不能用它操作本机下载队列。
+      return sub.webServer.register({ kind: 'exact', path: API_ROUTE, handler: makeApiHandler({ ...status, legacy: true }) });
     });
   } catch (e) {
     try { ctx?.logger?.warn?.(`[dsh-bili-eyes] 设置页接口没挂上：${e?.message ?? e}`); } catch { /* 忽略 */ }
@@ -371,6 +372,7 @@ export async function apply(ctx) {
     clearInterval(guardTimer);
     clearInterval(autoTimer);
     clearInterval(cleanup);
+    try { archive.stop(); } catch (e) { log('停止保存视频失败：' + e.message); }
     unbindHost();
     unregister();
   };

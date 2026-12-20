@@ -23,7 +23,8 @@ function fromUrl(u, strict = false) {
   }
   if (SHORT_HOSTS.has(host)) {
     if (!/^\/[0-9A-Za-z]{4,16}\/?$/.test(u.pathname)) throw new InputError('b23 短链格式不对');
-    return { kind: 'short', url: `https://${host}${u.pathname.replace(/\/$/, '')}` };
+    const short = { kind: 'short', url: `https://${host}${u.pathname.replace(/\/$/, '')}` };
+    return strict && page != null ? { ...short, page } : short;
   }
   throw new InputError(`只能看 B站视频（${ALL_HOSTS.join('、')}），这个链接是 ${host}`);
 }

@@ -2,16 +2,29 @@ import { InputError, parseInput, resolveShort } from './url.js';
 
 const links = /https?:\/\/[^\s<>"'，。】）)！？、\u4e00-\u9fff]+/gi;
 const ids = /BV[0-9A-Za-z]{10}|\bav\d+/g;
-const plain = (text) => text.replace(links, ' ').replace(ids, ' ').replace(/【[^】]*】/g, '').trim();
+const plain = (text) => text.replace(links, ' ').replace(ids, ' ').replace(/【[^】]*】/g, '').normalize('NFKC').trim();
+const pagePattern = /第\s*([0-9零一二两三四五六七八九十百]+)\s*p|(?<!\d)p\s*(\d+)|([零一二两三四五六七八九十百]+)\s*p/gi;
+const qualityPattern = /(?<!\d)(360|480|720|1080|1440|2160)\s*p?(?!\d)|4k/gi;
+
+function pageNumber(s) {
+  if (/^\d+$/.test(s)) return Number(s);
+  const m = s.replace('两', '二').match(/^([一二三四五六七八九])?(十)?([一二三四五六七八九])?$/);
+  if (!m || (!m[2] && m[3])) throw new InputError('请用数字指定分 P，例如「下载第 12 P」');
+  const digit = (ch) => '零一二三四五六七八九'.indexOf(ch);
+  return m[2] ? 10 * (m[1] ? digit(m[1]) : 1) + (m[3] ? digit(m[3]) : 0) : digit(m[1]);
+}
 
 export function archiveIntent(text) {
-  const t = plain(text);
-  if (/取消下载|停止下载|取消保存|别下了|不(?:要|用)下了|别存了|不用存了|取消任务/.test(t) &&
-      !/[?？]|怎么|能否|如何|吗|不(?:要|用)取消/.test(t)) return 'cancel';
+  const t = plain(text).replace(/(?:下载|保存|下|存)(?:好了|完了?)(?:就|再)?(?:告诉我|通知我|叫我)(?:一声)?[!。~]*$/, '');
+  if (/^(?:请|帮我|麻烦|把|先|这个|刚才的|刚才那个|视频|\s)*(?:取消下载|停止下载|取消保存|别下了|不(?:要|用)下了|别存了|不用存了|取消任务)(?:\s*#?[a-f\d]{8})?\s*[吧啊呀啦。!]*$/i.test(t)) return 'cancel';
   if (/进度|下(?:载)?好了|下载完|保存好|存好了|下完|到哪了|下好没|任务状态/.test(t)) return 'status';
-  const command = t.replace(/(?:不用|不要|别|无需)(?:先)?看(?:视频)?/g, '');
-  if (/[不别没未否]|已经|已下|过了|过吗|正在|暂缓|取消|停止|可以|能下|怎么|如何|是否|如果|[?？吗]|下载器|下载链接|教程|我自己|存图|图片|封面|表情|音频|字幕|[“”「」"]|下载过|下载了|保存了|失败|速度|历史|目录|路径|收藏夹|存到[Bb]站/.test(command)) return '';
-  return /下载|帮我下(?:个|一下|这|到|来|第|[吧啊呀哦]|$)|下到电脑|下下来|保存|存到|存一下|存下来|存个|存这|存档|帮我存|备份|直接存/.test(command) ? 'save' : '';
+  // 只接受明确的动作和修饰语。咨询、引用他人说法、未知宾语不能凭一个「下载」授权。
+  const command = t.replace(/(?:不用|不要|别|无需)(?:先)?看(?:视频)?了?/g, '')
+    .replace(pagePattern, '').replace(qualityPattern, '').replace(/\d+\s*p/gi, '').replace(/[\s,。!、~]+/g, '');
+  if (/下载链接|保存链接|存到B站|保存到B站/i.test(command)) return '';
+  if (!/下载|帮我下|下到|下下来|保存|存电脑|存到|存一下|存下来|存个|存这|存档|帮我存|备份|直接存/.test(command)) return '';
+  const rest = command.replace(/大肥鱼|小鲸鱼|麻烦|请|帮我|给我|替我|一下|顺便|先|接着|然后|直接|再|把|也|就|只要|只|你|我|刚才|刚刚|上面|上一|这个|这条|这部|这段|这一个|那个|那条|链接|分享|发给|给你|卡片|视频|哔哩哔哩|B站|看完|看看|看一看|下载|保存|备份|存档|存|下来|下|到|电脑|本地|里|上|高清|原画|最高画质|画质|个|的|吧|啊|呀|哦|啦/gi, '');
+  return rest ? '' : 'save';
 }
 
 export function videoSources(text, cards = []) {
@@ -23,13 +36,16 @@ export function videoSources(text, cards = []) {
 
 function options(text) {
   const t = plain(text);
-  const num = (s) => /^\d+$/.test(s) ? Number(s) : '零一二三四五六七八九十'.indexOf(s);
-  const withoutQuality = t.replace(/(?<![第\dPp])(360|480|720|1080|1440|2160)\s*[pP]?(?!\d)|4[kK]/g, ' ');
-  const pages = [...withoutQuality.matchAll(/第?\s*(\d+|[一二三四五六七八九十])\s*[pP](?![a-z])|[pP]\s*(\d+)/g)]
-    .map((m) => num(m[1] ?? m[2]));
-  const exact = t.match(/(?<![第\dPp])(360|480|720|1080|1440|2160)\s*[pP]?(?!\d)|4[kK]/);
+  const pages = [];
+  const rest = t.replace(pagePattern, (_, first, second, third) => {
+    pages.push(pageNumber(first ?? second ?? third));
+    return ' ';
+  });
+  const qualities = [...rest.matchAll(qualityPattern)].map((m) => Number(m[1] ?? 2160));
+  for (const m of rest.replace(qualityPattern, '').matchAll(/(\d+)\s*p/gi)) pages.push(Number(m[1]));
+  if (new Set(qualities).size > 1) throw new InputError('请指定一个画质');
   if (new Set(pages).size > 1 || /全部|整套|整部|都下|都存|所有|全集|批量/.test(t)) throw new InputError('一次只能保存一个分 P，请指定一条视频和分 P');
-  return { requestedPage: pages[0], exact: exact ? Number(exact[1] ?? 2160) : null };
+  return { requestedPage: pages[0], exact: qualities[0] ?? null };
 }
 
 export function ownerRequest(history, action, now = Date.now()) {
@@ -62,8 +78,11 @@ export async function archiveTarget({ sources, requestedPage, exact }, client, f
   await client.ensureBuvid();
   for (const raw of sources) {
     let target = parseInput(raw, { strict: true });
-    if (target.kind === 'short') target = await follow(target.url, { strict: true });
-    else if (!/^https?:/i.test(raw)) target.page = undefined;
+    if (target.kind === 'short') {
+      const linked = await follow(target.url, { strict: true });
+      if (target.page != null && linked.page != null && target.page !== linked.page) throw new InputError('短链和跳转后的分 P 不一致，请提供完整链接');
+      target = { ...linked, page: target.page ?? linked.page };
+    } else if (!/^https?:/i.test(raw)) target.page = undefined;
     const v = await client.view(target);
     if (!/^BV[0-9A-Za-z]{10}$/.test(v?.bvid)) throw new InputError('视频编号无效');
     if (target.page != null && requestedPage != null && requestedPage !== target.page) throw new InputError('文字和链接的分 P 不一致，请确认');

@@ -166,7 +166,7 @@ const pick = (q, k) => String(q.get(k) ?? '').trim();
 
 async function getView(view, ctx, q = new URLSearchParams()) {
   const cfg = loadConfig();
-  if (view === 'tasks') return { ...taskCenter(cfg), archive: archive.snapshot() };
+  if (view === 'tasks') return { ...taskCenter(cfg), archive: ctx.legacy ? null : archive.snapshot() };
   if (view === 'billing') return { report: usageReport(cfg, new Date(), true) };
   if (view === 'videoQueue') return { items: videoQueue(), capacity: cfg.videoQueueMax };
   if (view === 'overview') {
@@ -335,6 +335,11 @@ const CACHE_DIRS = {
 
 async function postAction(body, ctx) {
   const cfg = loadConfig();
+  if (ctx.legacy && (body.action === 'archive' ||
+      (body.action === 'saveConfig' && Object.keys(body.config ?? {}).some((k) => k.startsWith('archive'))) ||
+      (body.action === 'resetConfig' && body.group === 'archive'))) {
+    throw new Error('保存视频需要支持主人认证的 DSH 设置接口，请升级 DSH');
+  }
   switch (body.action) {
     case 'archive': return { message: await archive.local(body) };
     // 表情设置改了：评论、私信、动态三个工具马上换成新说明（index.js 的 refreshTools）
@@ -547,7 +552,7 @@ function emoteView(cfg) {
 export function makeApiFetch(ctx) {
   const handle = makeApiHandler(ctx);
   return async (request) => {
-    const req = Readable.from(request.method === 'POST' ? [Buffer.from(await request.arrayBuffer())] : []);
+    const req = request.body ? Readable.fromWeb(request.body) : Readable.from([]);
     req.method = request.method;
     req.url = request.url;
     req.headers = Object.fromEntries(request.headers);

@@ -2276,7 +2276,8 @@ function ArchiveCard({ data, toast, go, reload }) {
       desc: data.enabled ? "保存到 " + data.directory + " · 按日期归档，清缓存不会删除成品。" : "打开保存设置，选择目录并启用。支持主人 QQ 私聊和本机链接。"
     },
     data.error && h("div", { className: "be-err" }, data.error),
-    data.enabled && h(
+    data.external && h("div", { className: "be-faint" }, "另一实例正在下载，请在发起下载的任务中心操作。"),
+    data.enabled && !data.external && h(
       "div",
       { className: "be-row" },
       h("input", {
@@ -2312,7 +2313,7 @@ function ArchiveCard({ data, toast, go, reload }) {
           "div",
           { className: "be-row" },
           h("span", { className: "be-badge " + (j.active ? "brand" : j.file ? "ok" : "") }, j.label),
-          j.active ? h(ConfirmBtn, { label: "取消", confirmLabel: "确认取消？", disabled: pending, onConfirm: () => run("cancel", j.id) }) : j.file ? h(Btn, { onClick: () => copy(j.file) }, "复制路径") : data.enabled && h(Btn, { disabled: pending, onClick: () => run("retry", j.id) }, "重试")
+          j.active ? h(ConfirmBtn, { label: "取消", confirmLabel: "确认取消？", disabled: pending || data.external, onConfirm: () => run("cancel", j.id) }) : j.file ? h(Btn, { onClick: () => copy(j.file) }, "复制路径") : data.enabled && h(Btn, { disabled: pending || data.external, onClick: () => run("retry", j.id) }, "重试")
         )
       ),
       h("div", { className: "be-faint" }, [
