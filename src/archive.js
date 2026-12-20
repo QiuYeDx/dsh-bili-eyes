@@ -163,7 +163,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     return '已请求取消 #' + j.id.slice(0, 8);
   }
 
-  async function enqueue(input, owner = '', groupRef = '') {
+  async function enqueue(input, owner = '', groupRef = '', stillCurrent) {
     load();
     const current = generation;
     const cfg = config();
@@ -176,6 +176,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     try { video = await resolve(input, client(cfg)); }
     catch (e) { throw new InputError(publicError(e)); }
     if (current !== generation) throw new InputError('插件已停止，请重新提交');
+    if (stillCurrent && !stillCurrent()) throw new InputError('QQ 会话已改变，请重新提交');
     if (input.expectedCid && video.cid !== input.expectedCid) throw new InputError('这个分 P 的内容已变，请重新确认链接');
     const live = config();
     if (checkArchive(live) !== root || live.archiveQuality !== cfg.archiveQuality || (groupRef && !live.archiveGroup) ||
@@ -239,9 +240,11 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       if (current !== generation) throw new InputError('插件已停止，请重新提交');
       if (!history) throw new InputError(cfg.archiveGroup ? '无法核实当前 QQ 会话或主人身份' : '当前仅支持主人私聊，可在保存视频设置里开启主人群聊指令');
       const groupRef = history.groupId ? digest('group:' + history.groupId) : '';
-      if (groupRef && !cfg.archiveGroup) throw new InputError('群聊下载已关闭');
+      const live = config();
+      if (live.gateMode !== 'dsh-qq' || live.qqBridgeDir !== cfg.qqBridgeDir) throw new InputError('QQ 会话已改变，请重新提交');
+      if (groupRef && (!cfg.archiveGroup || !live.archiveGroup)) throw new InputError('群聊下载已关闭');
       const action = args.action;
-      if (action === 'save') return await enqueue(ownerRequest(history, 'save'), history.owner, groupRef);
+      if (action === 'save') return await enqueue(ownerRequest(history, 'save'), history.owner, groupRef, history.stillCurrent);
       if (action !== 'status' && action !== 'cancel') throw new InputError('请选择保存、查询或取消');
       const req = groupRef || action === 'cancel' ? ownerRequest(history, action) : null;
       load();

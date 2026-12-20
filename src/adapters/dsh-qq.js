@@ -3,15 +3,17 @@
 //   config.json        主人 QQ（ownerQQ）、OneBot 地址和令牌（snowluma.httpUrl / accessToken）、控制台端口（consolePort）
 //   state/console-token 控制台令牌（config.json 里没写时）
 //   state/sessions.json 桥接会话 → DSH 会话 id 的对照表
-// 门卫的三件事：
+// 门卫提供的能力：
 //   context        DSH 会话 id → 桥接会话 key：private:<主人QQ> 可信，群和别人的私聊不可信
 //   ownerMessages  用 OneBot 取主人的原话（和她的私聊；草稿在群里起的，再加上那个群）
 //   recentMessages 用 OneBot 取这个会话最近带链接、@ 她或引用回复的消息（认「这个视频是谁叫她看的」）
+//   archiveMessages 核实本次保存、查询或取消的指令，群聊不继承主人权限
 //   notify         改写桥接里停用的定时任务（「B站收件箱」「B站推荐」，没有就建）再立即运行，让她在主人私聊里醒来；
 //                  桥接不通时用 OneBot 直接私聊主人一句，至少消息不丢
 import fs from 'node:fs';
 import path from 'node:path';
 import { cut } from '../look.js';
+import { archiveIntent } from '../archive-request.js';
 
 const INBOX = { name: 'B站收件箱', marker: '【新消息】', fallback: '【B站收件箱】', base: [
   'B站小号的收件箱有新消息（见下面【新消息】，由 B站插件填写）。先调用 bili_inbox 看看待处理的。',
@@ -140,18 +142,25 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
     return selfId;
   };
 
+  function archiveKey(sessionId) {
+    const sessions = readJson(path.join(dir, 'state', 'sessions.json')).sessions ?? {};
+    const keys = Object.keys(sessions).filter((k) => sessions[k] === sessionId);
+    return sessionId && keys.length === 1 ? keys[0] : '';
+  }
+
   return {
     // 仅限存视频工具。会话和发言人分别核对，不能把整个群标成 trusted。
     async archiveMessages(sessionId) {
       const s = settings();
-      const keys = Object.entries(readJson(path.join(dir, 'state', 'sessions.json')).sessions ?? {}).filter(([, id]) => id === sessionId);
-      if (!sessionId || !/^\d{5,12}$/.test(s.ownerQQ) || keys.length !== 1) return null;
-      const key = keys[0][0];
+      const key = archiveKey(sessionId);
+      if (!key || !/^\d{5,12}$/.test(s.ownerQQ)) return null;
       const groupId = key.match(/^group:([1-9]\d{0,14})$/)?.[1] ?? '';
       if (groupId ? !cfg.archiveGroup : key !== 'private:' + s.ownerQQ) return null;
       const history = groupId
         ? await oneBot(s, 'get_group_msg_history', { group_id: Number(groupId), count: 60 })
         : await oneBot(s, 'get_friend_msg_history', { user_id: Number(s.ownerQQ), count: 40 });
+      const rows = history?.messages ?? [];
+      const bot = groupId ? String(rows.find((m) => m?.self_id)?.self_id || await self(s)) : '';
       const map = (m, lookup = false) => {
         if (!m || m.message_id == null || !Array.isArray(m.message)) return null;
         const sender = String(m.sender?.user_id ?? m.user_id ?? '');
@@ -159,22 +168,35 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
         const isOwner = sender === s.ownerQQ;
         if (groupId) {
           if (String(m.group_id) !== groupId || (m.message_type && m.message_type !== 'group')) return null;
-          if (!lookup && sender === String(m.self_id)) return null;
+          if (!lookup && sender === bot) return null;
         } else if (!isOwner || m.group_id || ((lookup || m.message_type) && m.message_type !== 'private')) return null;
+        const mentions = m.message.filter((x) => x.type === 'at').map((x) => String(x.data?.qq ?? ''));
         return { id: String(m.message_id), at: Number(m.time) * 1000, text: msgText(m), isOwner,
+          mentions: mentions.length > 0, atSelf: !!bot && mentions.includes(bot),
           reply: String(m.message.find((x) => x.type === 'reply')?.data?.id ?? ''),
           cards: m.message.filter((x) => x.type === 'json').flatMap(cardLinks),
           hasCard: m.message.some((x) => x.type === 'json'),
           otherMedia: m.message.some((x) => ['video', 'image', 'forward', 'mface', 'file'].includes(x.type)) };
       };
-      const messages = (history?.messages ?? []).map((m) => map(m)).filter(Boolean).sort((a, b) => a.at - b.at);
+      const messages = rows.map((m) => map(m)).filter(Boolean).sort((a, b) => a.at - b.at);
+      // 主人明确 @ 她后，允许短时间内夹杂普通闲聊。不能跨过其他指令、引用或新分享。
+      if (groupId && !messages.at(-1)?.isOwner) {
+        const i = messages.findLastIndex((m) => m.isOwner);
+        const request = messages[i];
+        if (request?.atSelf && Date.now() - request.at <= 30000 &&
+            messages.slice(i + 1).every((m) => !m.mentions && !m.reply && !m.hasCard && !m.otherMedia &&
+              !archiveIntent(m.text) && !/下载|帮我下|保存|存到|存一下|下完|下好|进度|状态|取消|停止|别下|大肥鱼|小鲸鱼|https?:|BV\w{10}|\bav\d+/i.test(m.text))) {
+          messages.length = i + 1;
+        }
+      }
       const last = messages.at(-1);
       const reply = last?.isOwner && last.reply;
       if (reply && /^-?\d+$/.test(reply) && !messages.some((m) => m.id === reply)) {
         const target = map(await oneBot(s, 'get_msg', { message_id: Number(reply) }).catch(() => null), true);
         if (target?.id === reply) messages.unshift(target);
       }
-      return { owner: s.ownerQQ, groupId, messages };
+      const stillCurrent = () => archiveKey(sessionId) === key && settings().ownerQQ === s.ownerQQ;
+      return stillCurrent() ? { owner: s.ownerQQ, groupId, messages, stillCurrent } : null;
     },
     async archiveNotice(owner, text) {
       const s = settings();

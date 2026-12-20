@@ -29,6 +29,12 @@ test('明确下载、仅分享、追问、拒绝及图片命令分开', () => {
   for (const t of ['这个帮我下载到电脑', '不用看，直接存下来', '这个帮我下个高清的，不用看', '看看，顺便帮我保存', '帮我下到电脑，第二 P']) assert.equal(archiveIntent(t), 'save', t);
   for (const t of ['这个能下载吗', '刚才下载好了吗', '不要下载', '不要帮我下载', '取消下载', '下载封面', '帮我保存图片', '【教你下载视频】' + url, '我已经下载过了', '你先看看']) assert.notEqual(archiveIntent(t), 'save', t);
   assert.equal(archiveIntent('不用下了'), 'cancel');
+  for (const text of ['你到哪了', '项目进度怎么样', '不用查下载进度', '别把进度发出来', '我没问下载好了吗']) {
+    assert.notEqual(archiveIntent(text), 'status', text);
+  }
+  for (const text of ['下载好了吗', '大肥鱼，查一下本群下载进度', '刚才那个视频下好了没', '查进度 #abcd1234', '下载到哪了？']) {
+    assert.equal(archiveIntent(text), 'status', text);
+  }
   assert.equal(archiveIntent('帮我下载一下，下载好了告诉我'), 'save');
   assert.equal(archiveIntent('这个存电脑，不用看了'), 'save');
   for (const text of ['别取消下载', '不要把刚才那个取消下载', '我没说取消下载', '看到“取消下载”了吗', '下载按钮在哪', '为什么下载这么慢', '下载链接', '下载要多久', '我想知道下载情况', '存到B站收藏夹']) {
@@ -116,7 +122,28 @@ test('群指令使用真实会话、群号和发送者，群友卡片须主人�
   assert.equal(await gate.archiveMessages('pm2'), null);
   assert.equal((await gate.context({ sessionId: 'g' })).trusted, false);
   assert.deepEqual((await read()).sources, [url]);
+  messages.push(msg(4, '88888', text('哈哈哈')));
+  assert.deepEqual((await read()).sources, [url], '明确 @ 她后有普通闲聊不打断');
+  messages.push(msg(5, '88888', at, text('看看这个')));
+  await assert.rejects(read(), /主人本人/);
+  messages.pop();
+  messages.push(msg(5, '88888', card));
+  await assert.rejects(read(), /主人本人/);
+  messages.pop();
+  messages.push(msg(5, '88888', text('不用下了')));
+  await assert.rejects(read(), /主人本人/);
+  messages.pop();
   messages.push(msg(4, '88888', text('主人说下载这个')));
+  await assert.rejects(read(), /主人本人/);
+  messages = [msg(1, owner, card), msg(2, owner, { type: 'at', data: { qq: '88888' } }, text('帮我下载'))];
+  await assert.rejects(read(), /没有 @ 我/);
+  messages = [msg(1, owner, card), msg(2, '88888', { type: 'image', data: {} }), msg(3, owner, at, text('帮我下载'))];
+  assert.deepEqual((await read()).sources, [url]);
+  messages = [msg(1, owner, card), msg(2, '88888', text(url)), msg(3, owner, at, text('帮我下载'))];
+  await assert.rejects(read(), /多个候选/);
+  messages = [msg(1, owner, card), msg(2, owner, text('帮我下载')), msg(3, '88888', text('哈哈哈'))];
+  await assert.rejects(read(), /主人本人/);
+  messages = [msg(1, owner, card), { ...ask, time: Math.floor(now / 1000) - 90 }, msg(4, '88888', text('哈哈哈'))];
   await assert.rejects(read(), /主人本人/);
   messages = [msg(1, '88888', card), ask];
   await assert.rejects(read(), /引用群友/);
@@ -126,11 +153,42 @@ test('群指令使用真实会话、群号和发送者，群友卡片须主人�
   await assert.rejects(read(), /同会话/);
   quoted.group_id = 81;
   assert.deepEqual((await read()).sources, [url]);
+  const snapshot = await gate.archiveMessages('g');
+  const sessionFile = path.join(dir, 'state/sessions.json');
+  const originalSessions = fs.readFileSync(sessionFile);
+  fs.writeFileSync(sessionFile, JSON.stringify({ sessions: { 'group:82': 'g' } }));
+  assert.equal(snapshot.stillCurrent(), false);
+  fs.writeFileSync(sessionFile, originalSessions);
   messages = [msg(1, owner, card), { ...ask, user_id: '88888' }];
   await assert.rejects(read(), /明确/);
   messages = [msg(1, owner, card), { ...ask, group_id: 82 }];
   await assert.rejects(read(), /明确/);
   assert.equal(await dshQqGate({ ...groupCfg, archiveGroup: false }, { fetchImpl }).archiveMessages('g'), null);
+});
+
+test('群内取消和查询不能把链接或引用当成任务号，群主人的新命令不能被旧命令替代', () => {
+  const req = (text, action, extra) => ownerRequest({ owner, groupId: '81', messages: [request(text, { isOwner: true, ...extra })] }, action);
+  assert.throws(() => req('取消下载 ' + bvid, 'cancel'), /任务号/);
+  assert.throws(() => req('取消下载 https://example.invalid/', 'cancel'), /任务号/);
+  assert.throws(() => req('不用下了', 'cancel', { reply: '12' }), /任务号/);
+  assert.throws(() => req('查进度', 'status', { hasCard: true }), /任务号/);
+  assert.equal(req('取消下载 #abcd1234', 'cancel', { reply: '12' }).text, '取消下载 #abcd1234');
+});
+
+test('群聊读取期间关闭权限或解析期间会话换绑，拒绝提交', async () => {
+  const live = { ...cfg, archiveGroup: true };
+  let current = true;
+  const history = { owner, groupId: '81', stillCurrent: () => current,
+    messages: [{ ...share, isOwner: true }, request('帮我下载', { isOwner: true })] };
+  const gate = () => ({ archiveMessages: async () => history });
+  const q = createArchive({ config: () => ({ ...live }), gate, client: () => client, file: path.join(tmp, 'binding.json'),
+    resolve: async () => { current = false; return video; } });
+  const pending = q.qq({ action: 'save' }, 'g');
+  live.archiveGroup = false;
+  assert.match(await pending, /关闭/);
+  live.archiveGroup = true;
+  assert.match(await q.qq({ action: 'save' }, 'g'), /会话已改变/);
+  assert.equal(q.snapshot().items.length, 0);
 });
 
 test('不同群、主人私聊的任务相互隔离，群友不能查进度或取消，停用时不放行', async () => {
