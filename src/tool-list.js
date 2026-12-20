@@ -8,7 +8,7 @@ export const commentsName = (cfg) => COMMENT_NAMES.includes(cfg?.commentsTool) ?
 
 export const READ_TOOLS = Object.freeze(['bili_look', 'bili_look_zoom', 'bili_find', 'bili_feed', 'bili_comments', 'bili_surf']);
 // 需由插件核实会话身份。dsh-qq 主人私聊与群聊共用工具列表，不能依赖白名单做授权。
-export const PRIVATE_TOOLS = Object.freeze(['bili_inbox']);
+export const PRIVATE_TOOLS = Object.freeze(['bili_inbox', 'bili_save_video']);
 export const WRITE_TOOLS = Object.freeze(['bili_like', 'bili_fav', 'bili_comment', 'bili_dm', 'bili_post', 'bili_follow', 'bili_confirm']);
 export const ALL_TOOLS = Object.freeze([...READ_TOOLS, ...PRIVATE_TOOLS, ...WRITE_TOOLS]);
 

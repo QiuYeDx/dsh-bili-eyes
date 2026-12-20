@@ -3,6 +3,13 @@
 这个文件记录 dsh-bili-eyes（B站伙伴）每个版本的变化，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 还没发布的改动写在最上面标着「（未发布）」的那一节，发版时换成日期，底下的链接改成指向 tag。
 
+## [0.11.0] - 未发布
+
+### 新增
+
+- **保存到电脑**。在「设置 → 保存视频」选择专用目录，在任务中心粘贴普通视频链接。支持按分 P 保存、查重、取消、重试和复制路径。独立选择画质和音轨，合并并校验 MP4 后按日期归档，清理观看缓存不会删除成品。
+- **QQ 私聊下载**。主人分享链接或卡片后，可说「帮我下载到电脑」。支持引用、查询进度和取消。仅对经 dsh-qq 核实的主人私聊开放，默认关闭。请重新适配工具白名单并重启 DSH。
+
 ## [0.10.0] - 2026-12-19
 
 ### 新增
@@ -253,6 +260,7 @@
 
 - `bili_look` / `bili_look_zoom`：看 B站视频。分镜图（格号烧在图上）+ 每格的时间和台词 + 标题、UP、标签、简介、热评、弹幕热词和最密集的时段；放大看某几秒。只读，只认 B站。
 
+[0.11.0]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.10.0...main
 [0.10.0]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.8.3...v0.10.0
 [0.8.3]: https://github.com/QiuYeDx/dsh-bili-eyes/releases/tag/v0.8.3
 [0.8.2]: https://github.com/QiuYeDx/dsh-bili-eyes/releases/tag/v0.8.2

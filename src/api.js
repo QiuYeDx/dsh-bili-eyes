@@ -21,6 +21,8 @@ import { feed } from './feed.js';
 import { surf } from './surf.js';
 import { loadTrails } from './surf-agent.js';
 import { taskCenter } from './task-center.js';
+import { archive } from './archive.js';
+import { Readable } from 'node:stream';
 import { taskControl, pausedTasks } from './task-state.js';
 import { loadAuto, savedPlan, autoSurfNow } from './auto-surf.js';
 import { loadInbox, markStored } from './inbox.js';
@@ -164,7 +166,7 @@ const pick = (q, k) => String(q.get(k) ?? '').trim();
 
 async function getView(view, ctx, q = new URLSearchParams()) {
   const cfg = loadConfig();
-  if (view === 'tasks') return taskCenter(cfg);
+  if (view === 'tasks') return { ...taskCenter(cfg), archive: archive.snapshot() };
   if (view === 'billing') return { report: usageReport(cfg, new Date(), true) };
   if (view === 'videoQueue') return { items: videoQueue(), capacity: cfg.videoQueueMax };
   if (view === 'overview') {
@@ -334,6 +336,7 @@ const CACHE_DIRS = {
 async function postAction(body, ctx) {
   const cfg = loadConfig();
   switch (body.action) {
+    case 'archive': return { message: await archive.local(body) };
     // 表情设置改了：评论、私信、动态三个工具马上换成新说明（index.js 的 refreshTools）
     case 'saveConfig': { const config = saveConfig(body.config ?? {}); ctx.refreshTools?.(); return { config, invalid: invalidFields(config) }; }
     case 'resetConfig': {
@@ -541,6 +544,23 @@ function emoteView(cfg) {
 }
 
 /** 主接口。ctx.registered(): 工具是否已注册（DSH 里由插件提供，预览服务器里模拟）。 */
+export function makeApiFetch(ctx) {
+  const handle = makeApiHandler(ctx);
+  return async (request) => {
+    const req = Readable.from(request.method === 'POST' ? [Buffer.from(await request.arrayBuffer())] : []);
+    req.method = request.method;
+    req.url = request.url;
+    req.headers = Object.fromEntries(request.headers);
+    req.headers.host ??= new URL(request.url).host;
+    let init, response;
+    await handle(req, {
+      writeHead(status, headers) { init = { status, headers }; },
+      end(body) { response = new Response(body, init); },
+    });
+    return response;
+  };
+}
+
 export function makeApiHandler(ctx = { registered: () => true }) {
   return async function handler(req, res) {
     if (!sameOrigin(req)) return json(res, 403, { ok: false, error: '只接受本机 DSH 页面的请求' });

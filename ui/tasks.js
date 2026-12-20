@@ -4,6 +4,7 @@ import { fmtMs, when } from './helpers.js';
 import { React, h, useEffect, useState } from './host.js';
 import { amount } from './labels.js';
 import { VideoList } from './storage.js';
+import { ArchiveCard } from './archive.js';
 
 // 任务中心只读本地快照。暂停保留配置，取消只作用于按钮所在的那次运行。
 const TASK_LINKS = {
@@ -51,7 +52,7 @@ function TaskRow({ row, now, quietMode, go, reload, toast }) {
 function TaskCenter({ toast, active, go }) {
   const st = useView('tasks');
   useRefreshOnShow(active, st.reload);
-  const busy = st.data?.tasks.some((r) => r.active) || st.data?.videos.length;
+  const busy = st.data?.tasks.some((r) => r.active) || st.data?.videos.length || st.data?.archive?.busy;
   useEffect(() => {
     if (!active || st.loading || st.error) return undefined;
     const timer = setTimeout(st.reload, busy ? 2000 : 10000);
@@ -69,6 +70,7 @@ function TaskCenter({ toast, active, go }) {
         (d.writePaused || d.riskUntil) && h('div', { className: 'be-err' }, d.writePaused ? '写操作已全部暂停，读取和模型判断仍可运行。' : '风控暂停至 ' + when(d.riskUntil)),
         !d.notifyOn && d.reports > 0 && h('div', { className: 'be-err' }, '通知转达当前不可用，请检查门卫和每小时转达上限。'),
         h('div', null, d.tasks.map((row) => h(TaskRow, { key: row.task, row, now: d.now, quietMode: d.quietMode, go, toast, reload: st.reload })))),
+      d.archive && h(ArchiveCard, { data: d.archive, go, toast, reload: st.reload }),
       h(VideoList, { rows: d.videos, capacity: d.capacity, toast, reload: st.reload }));
   });
 }

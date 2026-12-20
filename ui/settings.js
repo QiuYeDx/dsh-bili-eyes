@@ -8,6 +8,7 @@ import { AsrCard, CacheCard, QueueCard } from './storage.js';
 
 // 分组只维护一个编辑入口。索引由服务端的字段描述生成，不展示配置值。
 const destinations = [
+  ['archive', '保存视频到电脑', 'settings', 'archive'],
   ['watch', '看视频', 'settings', 'watch'], ['limits', '限额与队列', 'settings', 'limits'],
   ['budget', '模型预算与单价', 'settings', 'budget'], ['paths', '缓存与存储路径', 'settings', 'storage'],
   ['asr', '语音识别', 'settings', 'asr'], ['ask', '群聊 · 谁叫的', 'watch', 'who'],
@@ -44,6 +45,7 @@ const groupPanel = (groups, extra) => function Panel(props) { return h(React.Fra
 const SETTINGS_SUBS = [
   ['index', '全部设置', SettingsIndex],
   ['watch', '看视频', groupPanel([GROUPS[0]])],
+  ['archive', '保存视频', groupPanel([['archive', '保存到电脑', '在任务中心粘贴视频链接，或在 QQ 私聊分享视频后说「帮我下载」。仅保存有权下载的内容。']])],
   ['limits', '限额', groupPanel([GROUPS[1]], QueueCard)],
   ['budget', '模型预算', groupPanel([['budget', '预算与单价', '按本机日期统计。单圈预算涵盖挑选、探索、总结和自己逛的互动决策。费用按当前填写的单价回算。']])],
   ['storage', '存储', groupPanel([GROUPS[2]], CacheCard)],

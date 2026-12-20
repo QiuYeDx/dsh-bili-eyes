@@ -141,6 +141,34 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
   };
 
   return {
+    // 下载核验需要保留仅含文字的请求。只读主人当前私聊，不混入群消息。
+    async archiveMessages(sessionId) {
+      const s = settings();
+      if (!sessionId || !/^\d{5,12}$/.test(s.ownerQQ) || bridgeKeyOf(dir, sessionId) !== 'private:' + s.ownerQQ) return null;
+      const history = await oneBot(s, 'get_friend_msg_history', { user_id: Number(s.ownerQQ), count: 40 });
+      const map = (m) => {
+        if (!m || m.group_id || (m.message_type && m.message_type !== 'private') ||
+            String(m.sender?.user_id ?? m.user_id) !== s.ownerQQ || m.message_id == null || !Array.isArray(m.message)) return null;
+        return { id: String(m.message_id), at: Number(m.time) * 1000, text: msgText(m),
+          reply: String(m.message.find((x) => x.type === 'reply')?.data?.id ?? ''),
+          cards: m.message.filter((x) => x.type === 'json').flatMap(cardLinks),
+          hasCard: m.message.some((x) => x.type === 'json'),
+          otherMedia: m.message.some((x) => ['video', 'image', 'forward', 'mface', 'file'].includes(x.type)) };
+      };
+      const messages = (history?.messages ?? []).map(map).filter(Boolean).sort((a, b) => a.at - b.at);
+      const reply = messages.at(-1)?.reply;
+      if (reply && /^-?\d+$/.test(reply) && !messages.some((m) => m.id === reply)) {
+        const target = map(await oneBot(s, 'get_msg', { message_id: Number(reply) }).catch(() => null));
+        if (target?.id === reply) messages.unshift(target);
+      }
+      return { owner: s.ownerQQ, messages };
+    },
+    async archiveNotice(owner, text) {
+      const s = settings();
+      if (!owner || owner !== s.ownerQQ) return false;
+      await oneBot(s, 'send_private_msg', { user_id: Number(owner), message: text, auto_escape: true });
+      return true;
+    },
     async hello() { return { protocol: 2, actions: ['hello', 'context', 'ownerMessages', 'recentMessages', 'notify'], name: 'dsh-qq 适配（插件内置）' }; },
     async context({ sessionId }) {
       const s = settings();

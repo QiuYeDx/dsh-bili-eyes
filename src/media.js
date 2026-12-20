@@ -52,7 +52,7 @@ export function pickAudio(tracks = []) {
   return [...(tracks ?? [])].filter((t) => urlsOf(t).length).sort((a, b) => a.bandwidth - b.bandwidth)[0] ?? null;
 }
 
-function urlsOf(t) {
+export function urlsOf(t) {
   const backup = t?.backupUrl ?? t?.backup_url;
   return [t?.baseUrl, t?.base_url, ...(Array.isArray(backup) ? backup : [])]
     .filter((url) => typeof url === 'string' && url.trim());
@@ -94,6 +94,12 @@ async function download(urls, file, signal) {
     } catch (e) { last = e; lastUrl = url; if (signal?.aborted) break; }
   }
   throw new Error(`视频下载失败：${errText(last, lastUrl)}`);
+}
+
+export function muxMp4(cfg, tmp, audio, signal) {
+  const input = (ext) => ['-protocol_whitelist', 'file', '-i', tmp + ext];
+  return run(mediaBins(cfg).ffmpegPath, ['-hide_banner', '-v', 'error', '-y', ...input('.v'), ...(audio ? input('.a') : []),
+    '-map', '0:v:0', ...(audio ? ['-map', '1:a:0'] : []), '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', tmp], 120_000, signal);
 }
 
 function run(bin, args, timeoutMs, signal) {
@@ -184,9 +190,7 @@ export function downloadVideo(client, { bvid, cid, page = 1, maxShort, cfg, defe
       try { await Promise.all(tracks); }
       catch (e) { stop.abort(); await Promise.allSettled(tracks); throw e; }
       signal.throwIfAborted();
-      const { ffmpegPath } = mediaBins(cfg);
-      await run(ffmpegPath, ['-hide_banner', '-v', 'error', '-y', '-i', `${tmp}.v`, ...(a ? ['-i', `${tmp}.a`] : []),
-        '-map', '0:v:0', ...(a ? ['-map', '1:a:0'] : []), '-c', 'copy', '-movflags', '+faststart', '-f', 'mp4', tmp], 120_000, signal);
+      await muxMp4(cfg, tmp, !!a, signal);
       fs.renameSync(tmp, file);
     } finally {
       for (const f of [`${tmp}.v`, `${tmp}.a`, tmp]) fs.rmSync(f, { force: true });

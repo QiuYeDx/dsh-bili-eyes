@@ -275,7 +275,7 @@ test('设置改了不用重启：评论、私信、动态马上重新注册，�
   };
   const dispose = await apply(ctx);
   try {
-    assert.equal(tools.size, 14);
+    assert.equal(tools.size, 15);
     assert.equal('sticker' in tools.get('bili_comment').parameters, false);
     for (let i = 0; i < 50 && !handler; i += 1) await new Promise((r) => setTimeout(r, 20));
     const { Readable } = await import('node:stream');
@@ -290,7 +290,7 @@ test('设置改了不用重启：评论、私信、动态马上重新注册，�
     const comment = tools.get('bili_comment');
     assert.ok(comment.parameters.sticker, '打开表情包后马上有 sticker 参数');
     assert.match(comment.description, /比心/);
-    assert.equal(tools.size, 14);
+    assert.equal(tools.size, 15);
     assert.equal(E.emoteStale((await import('../src/config.js')).loadConfig(), S.loadStickers().list), false);
     await post({ action: 'saveConfig', config: { writeGapSeconds: 61 } });
     assert.equal(disposed, 3, '别的设置不触发重新注册');

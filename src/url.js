@@ -8,10 +8,12 @@ const ALL_HOSTS = [...VIDEO_HOSTS, ...SHORT_HOSTS];
 
 export class InputError extends Error {}
 
-function fromUrl(u) {
+function fromUrl(u, strict = false) {
   if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new InputError('只支持 http(s) 链接');
   const host = u.hostname.toLowerCase();
-  const page = Number(u.searchParams.get('p')) || 1;
+  const p = u.searchParams.get('p');
+  if (strict && p != null && (!/^[1-9]\d{0,4}$/.test(p) || u.searchParams.getAll('p').length !== 1)) throw new InputError('分 P 参数无效');
+  const page = strict && p == null ? undefined : Number(p) || 1;
   if (VIDEO_HOSTS.has(host)) {
     const bv = u.pathname.match(/^\/video\/(BV[0-9A-Za-z]{10})\/?$/);
     if (bv) return { kind: 'video', bvid: bv[1], page };
@@ -27,7 +29,7 @@ function fromUrl(u) {
 }
 
 /** 解析模型传进来的 url 参数。返回 {kind:'video', bvid|aid, page} 或 {kind:'short', url}。 */
-export function parseInput(raw) {
+export function parseInput(raw, { strict = false } = {}) {
   // QQ 小程序 / 结构化分享卡片是一段 JSON，链接在 qqdocurl、jumpUrl 里，斜杠转义成了 \/、& 写成 &amp;
   const text = String(raw ?? '').trim().replace(/\\\//g, '/').replace(/&amp;/g, '&');
   if (!text) throw new InputError('没有给链接');
@@ -44,13 +46,13 @@ export function parseInput(raw) {
   }
   let lastError;
   for (const s of urls) {
-    try { return fromUrl(new URL(s)); } catch (e) { lastError = e; }
+    try { return fromUrl(new URL(s), strict); } catch (e) { lastError = e; }
   }
   throw lastError instanceof InputError ? lastError : new InputError('链接格式不对');
 }
 
 /** 跟随 b23 短链：手动处理重定向，只允许跳到 B站域名（防止借短链访问本机或内网）。 */
-export async function resolveShort(shortUrl, { fetchImpl = fetch, userAgent } = {}) {
+export async function resolveShort(shortUrl, { fetchImpl = fetch, userAgent, strict = false } = {}) {
   let url = shortUrl;
   for (let hop = 0; hop < 4; hop += 1) {
     const r = await fetchImpl(url, { redirect: 'manual', headers: userAgent ? { 'user-agent': userAgent } : {}, signal: AbortSignal.timeout(8000) });
@@ -58,8 +60,8 @@ export async function resolveShort(shortUrl, { fetchImpl = fetch, userAgent } = 
     if (!loc) throw new InputError('短链没有跳转到视频（可能已失效）');
     const next = new URL(loc, url);
     const host = next.hostname.toLowerCase();
-    if (!ALL_HOSTS.includes(host)) throw new InputError(`短链跳到了 B站以外的地址（${host}），不看`);
-    if (VIDEO_HOSTS.has(host)) return fromUrl(next);
+    if (next.port || next.username || next.password || !['http:', 'https:'].includes(next.protocol) || !ALL_HOSTS.includes(host)) throw new InputError(`短链跳到了 B站以外的地址（${host}），不看`);
+    if (VIDEO_HOSTS.has(host)) return fromUrl(next, strict);
     url = next.href;
   }
   throw new InputError('短链跳转次数太多');

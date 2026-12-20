@@ -23,7 +23,7 @@ test('评论工具别名默认不变，只替换读取工具，不能借配置�
   assert.equal(toolsFor(DEFAULTS), ALL_TOOLS);
   assert.ok(readToolsFor(compat).includes(alias));
   assert.ok(!readToolsFor(compat).some((name) => [...PRIVATE_TOOLS, ...WRITE_TOOLS].includes(name)));
-  assert.deepEqual(toolsFor(compat).slice(-8), [...PRIVATE_TOOLS, ...WRITE_TOOLS]);
+  assert.deepEqual(toolsFor(compat).slice(-PRIVATE_TOOLS.length - WRITE_TOOLS.length), [...PRIVATE_TOOLS, ...WRITE_TOOLS]);
   assert.equal(new Set(toolsFor(compat)).size, ALL_TOOLS.length);
   const normal = toolSpecs(DEFAULTS, []);
   const alt = toolSpecs(compat, []);
