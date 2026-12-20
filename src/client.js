@@ -2321,7 +2321,8 @@ function ArchiveCard({ data, toast, go, reload }) {
         when(j.at),
         j.height && j.height + "p",
         j.bytes && (j.bytes / 1048576).toFixed(1) + " MiB",
-        j.notice === "failed" && "QQ 通知未送达"
+        j.notice === "requested" && "已交给私聊模型",
+        j.notice === "failed" && "未确认私聊通知已交接"
       ].filter(Boolean).join(" · ")),
       j.file && h("div", { style: { userSelect: "text" } }, j.file),
       j.error && h("div", { className: "be-err" }, j.error)

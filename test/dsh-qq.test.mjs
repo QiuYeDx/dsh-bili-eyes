@@ -44,8 +44,8 @@ function fakeNet({ schedulerDown = false } = {}) {
     if (u.pathname === '/api/scheduler') return ok({ tasks });
     if (u.pathname === '/api/scheduler/tasks' && init.method === 'POST') { const t = { id: tasks.length + 1, enabled: false, ...body }; tasks.push(t); return ok({ task: t }); }
     const m = /\/api\/scheduler\/tasks\/(\d+)(\/run)?$/.exec(u.pathname);
-    if (m && !m[2]) { Object.assign(tasks[Number(m[1]) - 1], body); return ok({}); }
-    if (m && m[2]) return ok({ ok: true });
+    if (m && !m[2]) { const task = tasks[Number(m[1]) - 1]; Object.assign(task, body); return ok({ ok: true, task }); }
+    if (m && m[2]) return ok({ ok: true, taskId: Number(m[1]), outcomes: [{ target: 'private:10001', status: 'sent' }] });
     return { ok: false, status: 404, json: async () => ({}) };
   };
   return { calls, tasks, fetchImpl };
@@ -73,6 +73,38 @@ test('dsh-qq 门卫：只有主人私聊可信；只取主人的原话（群友�
   const grp = await g.ownerMessages({ sessionId: 's-grp', since: 0 });
   assert.deepEqual(grp.messages.map((m) => m.text).sort(), ['关注吧', '可以', '旧的'].sort());
   assert.equal(net.calls.find((c) => c.url.includes('get_friend')).headers.authorization, 'Bearer k');
+});
+
+test('下载通知只唤醒主人私聊，复用停用的 AI 任务，不直接发送固定文字', async () => {
+  const dir = bridgeDir(); const net = fakeNet();
+  const g = dshQqGate({ qqBridgeDir: dir }, net);
+  assert.equal(await g.archiveNotice('10001', '1234abcd'), true);
+  assert.equal(await g.archiveNotice('10001', 'abcd5678'), true);
+  assert.equal(net.tasks.length, 1);
+  const [task] = net.tasks;
+  assert.deepEqual([task.enabled, task.kind, task.targets], [false, 'ai', ['private:10001']]);
+  assert.match(task.instruction, /bili_save_video.*status/);
+  assert.match(task.instruction, /abcd5678$/);
+  assert.doesNotMatch(task.instruction, /1234abcd/);
+  assert.equal(net.calls.filter((c) => c.url.endsWith('/run')).length, 2);
+  task.targets = ['group:555'];
+  assert.equal(await g.archiveNotice('10001', '11111111'), false);
+  assert.equal(await g.archiveNotice('20002', '11111111'), false);
+  assert.equal(await g.archiveNotice('10001', 'untrusted input'), false);
+  assert.equal(net.calls.filter((c) => c.url.endsWith('/run')).length, 2);
+  assert.equal(net.calls.some((c) => c.url.includes('send_private_msg')), false);
+});
+
+test('下载通知被桥接跳过或超时时，不记为送达，不走固定消息兜底', async () => {
+  const dir = bridgeDir();
+  for (const down of [true, false]) {
+    const net = fakeNet({ schedulerDown: down });
+    const g = dshQqGate({ qqBridgeDir: dir }, { fetchImpl: (url, init) => url.endsWith('/run')
+      ? Response.json({ ok: true, taskId: 1, outcomes: [{ target: 'private:10001', status: 'skipped' }] })
+      : net.fetchImpl(url, init) });
+    assert.equal(await g.archiveNotice('10001', '1234abcd').catch(() => false), false);
+    assert.equal(net.calls.some((c) => c.url.includes('send_private_msg')), false);
+  }
 });
 
 test('dsh-qq 转达：没有唤醒任务就建一个停用的，改写指令再运行；桥接不通就直接私聊主人', async () => {

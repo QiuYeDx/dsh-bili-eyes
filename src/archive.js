@@ -18,6 +18,14 @@ const size = (n) => (n / 1048576).toFixed(1) + ' MiB';
 const matching = (a, b) => a.bvid === b.bvid && a.cid === b.cid;
 // 群内结果不包含标题、目录、真实文件名、错误详情或其他会话信息。
 const groupSummary = (j) => ['#' + j.id.slice(0, 8), label[j.state], j.height && j.height + 'p', j.bytes && size(j.bytes)].filter(Boolean).join(' · ');
+// 给模型的是某一时刻的事实。未完成时不预测发出消息时的状态。
+function saveResult(j, group, duplicate = false) {
+  return JSON.stringify({
+    id: j.id.slice(0, 8), state: j.state, phase: label[j.state], final: !busy(j),
+    observedAt: new Date().toISOString(), duplicate, height: j.height, bytes: j.bytes,
+    ...(group ? {} : { title: j.title, page: j.page, file: j.state === 'done' ? j.file : undefined, error: j.error }),
+  });
+}
 const summary = (j) => [
   '#' + j.id.slice(0, 8), '《' + j.title + '》' + (j.pages > 1 ? ' P' + j.page : ''), label[j.state],
   j.height && j.height + 'p', j.bytes && size(j.bytes), j.error, j.state === 'done' && j.file,
@@ -69,11 +77,27 @@ function queueLock(file) {
   };
 }
 
-export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), config = loadConfig,
+export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), config = loadConfig, replyWindowMs = 2500,
   client = (cfg) => makeClient(cfg).client, gate = dshQqGate, transfer = saveMedia, resolve = archiveTarget } = {}) {
-  let data, running, controller;
+  let data, running, controller, notifying;
   const lock = queueLock(file);
   let generation = 0;
+  // 只等本次 QQ 请求。等待超时、聊天取消都不影响已经受理的下载。
+  const replies = new Map();
+  function waitForResult(j, signal) {
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', finish);
+        replies.delete(j);
+        resolve(saveResult(j, !!j.groupRef));
+      };
+      const timer = setTimeout(finish, replyWindowMs);
+      replies.set(j, finish);
+      signal?.addEventListener('abort', finish, { once: true });
+      if (signal?.aborted) finish();
+    });
+  }
   const persist = () => {
     if (!lock.held) throw new InputError('此任务由另一实例管理');
     const tmp = file + '.' + randomUUID() + '.tmp';
@@ -111,10 +135,26 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     const cfg = config();
     if (!j.owner || !cfg.archiveNotify || cfg.gateMode !== 'dsh-qq' || j.state === 'cancelled') return;
     try {
-      const ok = await gate(cfg).archiveNotice(j.owner, '【B站视频】' + summary(j));
-      j.notice = ok ? 'sent' : 'failed';
+      const ok = await gate(cfg).archiveNotice(j.owner, j.id.slice(0, 8));
+      j.notice = ok ? 'requested' : 'failed';
     } catch { j.notice = 'failed'; }
     persist();
+  }
+
+  function releaseIfIdle() {
+    if (!running && !notifying) lock.release();
+  }
+
+  // 私聊唤醒复用一个桥接任务，必须串行，但不能卡住下一条视频下载。
+  function queueNotice(j) {
+    const current = generation;
+    const next = (notifying ?? Promise.resolve()).then(() => {
+      if (generation === current) return notify(j);
+    }).catch(() => { j.notice = 'failed'; }).finally(() => {
+      if (notifying === next) notifying = null;
+      releaseIfIdle();
+    });
+    notifying = next;
   }
 
   async function drain() {
@@ -139,17 +179,21 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       }
       controller = null;
       persist();
-      await notify(j);
+      const reply = replies.get(j);
+      reply?.();
+      // 私聊中已向当前对话交回最终结果，不再发第二份通知。
+      if (j.owner && (!reply || j.groupRef)) queueNotice(j);
     }
   }
 
   function start() {
     if (!running) running = Promise.resolve().then(drain).catch(() => {
       for (const j of data.jobs.filter(busy)) Object.assign(j, { state: 'failed', error: '无法更新任务记录，请检查磁盘空间与权限' });
+      for (const finish of replies.values()) finish();
     }).finally(() => {
       running = null;
       if (data.jobs.some(busy)) start();
-      else lock.release();
+      else releaseIfIdle();
     });
   }
 
@@ -158,7 +202,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     if (!lock.held) throw new InputError('当前实例没有可取消的任务');
     const j = data.jobs.find((x) => x.id === id && busy(x));
     if (!j) throw new InputError('没有找到可取消的任务');
-    if (j.state === 'waiting') { j.state = 'cancelled'; persist(); }
+    if (j.state === 'waiting') { j.state = 'cancelled'; persist(); replies.get(j)?.(); }
     else controller?.abort();
     return '已请求取消 #' + j.id.slice(0, 8);
   }
@@ -187,13 +231,13 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     lock.acquire();
     try {
       if (fresh) load(true);
-      return submit(video, owner, root, cfg, key, groupRef);
+      return submit(video, owner, root, cfg, key, groupRef, signal);
     } finally {
-      if (!running) lock.release();
+      releaseIfIdle();
     }
   }
 
-  function submit(video, owner, root, cfg, key, groupRef) {
+  function submit(video, owner, root, cfg, key, groupRef, signal) {
     if (key && data.used[key]) return '此请求已处理，请查进度或重新发起';
     const existing = data.jobs.find((j) => {
       if (j.root !== root || !matching(j, video)) return false;
@@ -212,11 +256,11 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       if (key) delete data.used[key];
       throw new InputError('无法写入下载任务记录');
     }
+    const wait = owner && !existing && !running && replyWindowMs > 0;
     if (!existing) start();
-    if (groupRef) {
-      if (j.owner !== owner || j.groupRef !== groupRef) return '已处理这条保存请求，无需重复下载。';
-      return groupSummary(j);
-    }
+    if (groupRef && (j.owner !== owner || j.groupRef !== groupRef)) return '已处理这条保存请求，无需重复下载。';
+    if (wait) return waitForResult(j, signal);
+    if (owner) return saveResult(j, !!groupRef, !!existing);
     return (existing ? '没有重复下载。' : '') + summary(j);
   }
 
@@ -287,10 +331,14 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       if (j.state === 'waiting') Object.assign(j, { state: 'interrupted', error: '插件已停止，可手动重试' });
     }
     controller?.abort();
+    for (const finish of replies.values()) finish();
     persist();
   }
 
-  return { snapshot, local, qq, idle: () => running, stop };
+  async function idle() {
+    while (running || notifying) await Promise.all([running, notifying]);
+  }
+  return { snapshot, local, qq, idle, stop };
 }
 
 export const archive = createArchive();

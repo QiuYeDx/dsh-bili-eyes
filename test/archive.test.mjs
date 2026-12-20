@@ -111,7 +111,7 @@ test('截图场景：连续消息和补字沿用原请求，模型重试只建�
       fs.writeFileSync(dest, 'abcd');
       return { file: dest, bytes: 4, height: 1080 };
     } });
-  assert.match(await q.qq(args, 'g'), /排队/);
+  assert.equal(JSON.parse(await q.qq(args, 'g')).state, 'done');
   history.messages.push(fix);
   assert.match(await q.qq(args, 'g'), /已处理/);
   await q.idle();
@@ -221,7 +221,7 @@ test('群指令核实会话、群号和发送者，群友卡片可以由模型�
 test('模拟模型先取候选再选定群友分享，整条链路只解析匹配的消息，私密字段不回群', async () => {
   const dir = path.join(tmp, 'model-roundtrip');
   fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ownerQQ: owner }));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ownerQQ: owner, consoleToken: 'test-only' }));
   fs.writeFileSync(path.join(dir, 'state/sessions.json'), JSON.stringify({ sessions: { 'group:81': 'session' } }));
   const command = '第二个留着回家投屏看，给我清晰点';
   const messages = ['https://b23.tv/abc123', url + '?p=2&vd_source=private-token', command, '哈哈'].map((text, i) => ({
@@ -232,9 +232,15 @@ test('模拟模型先取候选再选定群友分享，整条链路只解析匹�
   const notices = [];
   const gate = (cfg) => dshQqGate(cfg, { fetchImpl: async (endpoint, opts) => {
     if (endpoint.endsWith('/get_group_msg_history')) return Response.json({ status: 'ok', data: { messages } });
-    assert.ok(endpoint.endsWith('/send_private_msg'));
-    notices.push(JSON.parse(opts.body));
-    return Response.json({ status: 'ok', data: {} });
+    const target = 'private:' + owner;
+    if (endpoint.endsWith('/api/scheduler')) return Response.json({ tasks: [] });
+    if (endpoint.endsWith('/tasks')) return Response.json({ task: { id: 7, ...JSON.parse(opts.body) } });
+    if (endpoint.endsWith('/tasks/7')) {
+      notices.push(JSON.parse(opts.body));
+      return Response.json({ task: { id: 7, kind: 'ai', enabled: false, targets: [target], ...notices[0] } });
+    }
+    assert.ok(endpoint.endsWith('/tasks/7/run'));
+    return Response.json({ ok: true, taskId: 7, outcomes: [{ target, status: 'sent' }] });
   } });
   const seen = [], transfers = [];
   const output = path.join(dir, 'fixture.mp4');
@@ -255,14 +261,15 @@ test('模拟模型先取候选再选定群友分享，整条链路只解析匹�
   assert.equal(seen.length, 0);
   const chosen = { ...args, url: bvid, page: 2 };
   const result = await q.qq(chosen, 'session');
-  assert.match(result, /排队/);
+  assert.equal(JSON.parse(result).state, 'done');
   assert.doesNotMatch(result, /秋夜|private-token|fixture/);
   await q.idle();
   assert.deepEqual(seen.map((t) => t.bvid), [bvid]);
   assert.deepEqual(transfers, [[bvid, 2, 1080]]);
   assert.equal(notices.length, 1);
-  assert.equal(notices[0].user_id, Number(owner));
-  assert.match(notices[0].message, /fixture\.mp4/);
+  assert.ok(notices[0].instruction.includes(JSON.parse(result).id));
+  assert.doesNotMatch(notices[0].instruction, /private-token|fixture\.mp4|秋夜|投屏/);
+  assert.equal(q.snapshot().items[0].notice, 'requested');
   assert.match(await q.qq(chosen, 'session'), /已处理/);
   assert.doesNotMatch(fs.readFileSync(path.join(dir, 'index.json'), 'utf8'), /private-token|投屏|https:/);
 });
@@ -307,13 +314,13 @@ test('不同群、主人私聊的任务相互隔离，群友不能查进度或�
   let n = 0;
   const gate = () => ({ archiveMessages: async (groupId) => ({ owner, groupId,
     messages: [{ ...share, isOwner: true }, request(text, { id: String(++n + 2), isOwner })] }) });
-  const q = createArchive({ config: () => live, file, gate, client: () => client,
+  const q = createArchive({ config: () => live, file, gate, client: () => client, replyWindowMs: 15,
     transfer: async (_, _cfg, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))) });
   const call = (group, action, id) => q.qq({ action, id }, group);
   const first = await call('81', 'save');
-  assert.match(first, /排队/);
+  assert.equal(JSON.parse(first).state, 'starting');
   assert.doesNotMatch(first, /秋夜|\.mp4/);
-  const id = first.match(/#(\w{8})/)[1];
+  const { id } = JSON.parse(first);
   assert.doesNotMatch(await call('82', 'save'), new RegExp(id));
   text = '大肥鱼，下载好了吗？';
   assert.match(await call('81', 'status'), new RegExp(id));
@@ -338,6 +345,101 @@ test('不同群、主人私聊的任务相互隔离，群友不能查进度或�
   assert.match(await call('81', 'status'), /已关闭/);
 });
 
+test('私聊内快速完成或失败，工具直接给最终事实，不另发通知', async () => {
+  for (const fail of [false, true]) {
+    const notices = [];
+    const gate = () => ({ archiveMessages: async () => ({ owner, messages: [share, request('留一下')] }),
+      archiveNotice: async (...args) => { notices.push(args); return true; } });
+    const output = path.join(tmp, 'fast-private.mp4');
+    const q = createArchive({ gate, config: () => cfg, file: path.join(tmp, 'quick-' + fail + '.json'), client: () => client,
+      transfer: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        if (fail) throw Error('untrusted diagnostic');
+        fs.writeFileSync(output, 'test');
+        return { file: output, bytes: 4, height: 1080 };
+      } });
+    const result = JSON.parse(await q.qq({ action: 'save' }, 'pm'));
+    assert.equal(result.final, true);
+    assert.equal(result.state, fail ? 'failed' : 'done');
+    assert.equal(result.file, fail ? undefined : output);
+    assert.equal(result.height, fail ? undefined : 1080);
+    assert.doesNotMatch(JSON.stringify(result), /untrusted diagnostic/);
+    await q.idle();
+    assert.equal(notices.length, 0);
+  }
+});
+
+test('超过等待窗口返回实测进度，不等到下载结束，后台完成后仅通知一次', async () => {
+  let finish;
+  const release = new Promise((r) => { finish = r; });
+  const notices = [];
+  const gate = () => ({ archiveMessages: async () => ({ owner, messages: [share, request('保存')] }),
+    archiveNotice: async (...args) => { notices.push(args); return true; } });
+  const q = createArchive({ gate, config: () => cfg, file: path.join(tmp, 'slow.json'), client: () => client, replyWindowMs: 25,
+    transfer: async (j, _cfg, { update }) => {
+      update({ state: 'downloading', height: 720, bytes: 3 });
+      await release;
+      const file = path.join(tmp, j.id + '.mp4');
+      fs.writeFileSync(file, 'test');
+      return { file, bytes: 4, height: 720 };
+    } });
+  const result = JSON.parse(await q.qq({ action: 'save' }, 'pm'));
+  assert.equal(result.final, false);
+  assert.equal(result.state, 'downloading');
+  assert.ok(Number.isFinite(Date.parse(result.observedAt)));
+  assert.equal(result.bytes, 3);
+  assert.equal(result.file, undefined);
+  assert.equal(notices.length, 0);
+  finish();
+  await q.idle();
+  assert.equal(q.snapshot().items[0].state, 'done');
+  assert.equal(notices.length, 1);
+});
+
+test('群聊快速完成即返回最终状态，慢通知不阻塞下一条下载，通知按顺序处理', async () => {
+  let finish;
+  const stalled = new Promise((r) => { finish = r; });
+  const notices = [];
+  let n = 0;
+  const gate = () => ({ archiveMessages: async () => ({ owner, groupId: '81',
+    messages: [request('保存 ' + [bvid, 'BV1SPaQ65Esg'][n], { id: String(++n), isOwner: true })] }),
+    archiveNotice: async (_, id) => { notices.push(id); await stalled; return true; } });
+  const q = createArchive({ gate, config: () => ({ ...cfg, archiveGroup: true }), file: path.join(tmp, 'slow-notice.json'),
+    client: () => ({ ...client, view: async ({ bvid }) => ({ ...video, bvid }) }),
+    transfer: async (j) => {
+      const file = path.join(tmp, j.id + '.mp4');
+      fs.writeFileSync(file, 'test');
+      return { file, bytes: 4, height: 720 };
+    } });
+  const first = JSON.parse(await q.qq({ action: 'save' }, 'group'));
+  const second = JSON.parse(await q.qq({ action: 'save' }, 'group'));
+  assert.equal(first.state, 'done');
+  assert.equal(second.state, 'done');
+  assert.deepEqual(notices, [first.id]);
+  finish();
+  await q.idle();
+  assert.deepEqual(notices, [first.id, second.id]);
+});
+
+test('聊天在等待时中止，下载继续，完成后仍然通知主人', async () => {
+  const ctrl = new AbortController();
+  let notices = 0;
+  const gate = () => ({ archiveMessages: async () => ({ owner, messages: [share, request('保存')] }),
+    archiveNotice: async () => { notices++; return true; } });
+  const q = createArchive({ gate, config: () => cfg, file: path.join(tmp, 'chat-abort.json'), client: () => client,
+    transfer: async (j, _cfg, { signal }) => {
+      ctrl.abort();
+      assert.equal(signal.aborted, false);
+      const file = path.join(tmp, j.id + '.mp4');
+      fs.writeFileSync(file, 'test');
+      return { file, bytes: 4, height: 720 };
+    } });
+  await q.qq({ action: 'save' }, 'pm', ctrl.signal);
+  await q.idle();
+  assert.equal(q.snapshot().items[0].state, 'done');
+  assert.equal(notices, 1);
+});
+
 test('群里保存完成只返回简短状态，私聊给出位置，同一原话不重放', async () => {
   const output = path.join(tmp, 'private-video.mp4');
   const notices = [];
@@ -355,7 +457,7 @@ test('群里保存完成只返回简短状态，私聊给出位置，同一原�
   await q.idle();
   assert.equal(notices.length, 1);
   assert.equal(notices[0][0], owner);
-  assert.ok(notices[0][1].includes(output));
+  assert.equal(notices[0][1], q.snapshot().items[0].id.slice(0, 8));
   assert.match(await save(), /已处理/);
   assert.doesNotMatch(await q.qq({ action: 'save' }, '82'), /private-video|秋夜|\.mp4/);
   text = '查一下本群下载进度';
@@ -416,7 +518,7 @@ test('队列串行、请求防重、取消、恢复、查重和通知失败独�
     fs.writeFileSync(output, 'abcd');
     return { file: output, bytes: 4, height: 1080 };
   };
-  const opts = { config: () => cfg, file, gate, client: () => client, transfer };
+  const opts = { config: () => cfg, file, gate, client: () => client, transfer, replyWindowMs: 0 };
   const q = createArchive(opts);
   const invoke = (session = 'pm') => q.qq({ action: 'save' }, session);
   assert.match(await invoke('other'), /主人私聊/);
@@ -525,9 +627,9 @@ test('设置页 Fetch 接口支持读取任务和禁用时拒绝提交', async (
 test('QQ 查询与取消必须匹配私聊任务，不能靠模型指定别的任务', async () => {
   let messages = [share, request('下载这个')];
   const gate = () => ({ archiveMessages: async () => ({ owner, messages }) });
-  const q = createArchive({ config: () => cfg, gate, client: () => client, file: path.join(tmp, 'qq.json'),
+  const q = createArchive({ config: () => cfg, gate, client: () => client, file: path.join(tmp, 'qq.json'), replyWindowMs: 15,
     transfer: async (_, _cfg, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))) });
-  assert.match(await q.qq({ action: 'save' }, 'pm'), /排队/);
+  assert.equal(JSON.parse(await q.qq({ action: 'save' }, 'pm')).state, 'starting');
   const id = q.snapshot().items[0].id.slice(0, 8);
   messages = [request('下载好了吗', { id: '3' })];
   assert.match(await q.qq({ action: 'status' }, 'pm'), new RegExp(id));

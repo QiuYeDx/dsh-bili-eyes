@@ -40,7 +40,8 @@ export function ArchiveCard({ data, toast, go, reload }) {
             : j.file ? h(Btn, { onClick: () => copy(j.file) }, '复制路径')
               : data.enabled && h(Btn, { disabled: pending || data.external, onClick: () => run('retry', j.id) }, '重试'))),
       h('div', { className: 'be-faint' }, ['#' + j.id.slice(0, 8), when(j.at), j.height && j.height + 'p',
-        j.bytes && (j.bytes / 1048576).toFixed(1) + ' MiB', j.notice === 'failed' && 'QQ 通知未送达'].filter(Boolean).join(' · ')),
+        j.bytes && (j.bytes / 1048576).toFixed(1) + ' MiB', j.notice === 'requested' && '已交给私聊模型',
+        j.notice === 'failed' && '未确认私聊通知已交接'].filter(Boolean).join(' · ')),
       j.file && h('div', { style: { userSelect: 'text' } }, j.file),
       j.error && h('div', { className: 'be-err' }, j.error))),
     data.items.length > 6 && h(Btn, { onClick: () => setMore(!more) }, more ? '收起' : '展开最近 ' + data.items.length + ' 条'));

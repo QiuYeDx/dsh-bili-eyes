@@ -347,7 +347,7 @@ export const FIELDS = Object.freeze([
   { key: 'archiveQuality', group: 'archive', type: 'enum', options: [['480', '480p'], ['720', '720p'], ['1080', '1080p'], ['2160', '4K']], label: '最高画质', hint: '自动选择不超过上限的最佳可用画质，具体以当前账号为准。' },
   { key: 'archiveMaxMb', group: 'archive', type: 'int', min: 1, max: 32768, unit: 'MiB', label: '单个视频上限' },
   { key: 'archiveReserveGb', group: 'archive', type: 'int', min: 1, max: 1024, unit: 'GiB', label: '磁盘保留空间' },
-  { key: 'archiveNotify', group: 'archive', type: 'bool', label: '私聊通知保存结果', hint: '仅 QQ 发起的任务。通过原桥接私聊主人，无需唤醒模型。' },
+  { key: 'archiveNotify', group: 'archive', type: 'bool', label: '私聊通知保存结果', hint: '群里发起或后台完成时，唤醒主人私聊的模型组织通知，可能增加模型用量。私聊当场完成只回复一次。' },
   { key: 'mediaMaxMb', group: 'limits', type: 'int', min: 100, max: 102400, unit: 'MB', label: '观看缓存容量上限', hint: '超了先删最旧的' },
   { key: 'cacheDir', group: 'paths', type: 'dir', label: '分镜缓存目录', hint: '留空 = dsh-video-storyboard 的默认位置（系统盘）' },
   { key: 'mediaDir', group: 'paths', type: 'dir', label: '观看缓存目录', hint: '留空 = 系统临时目录' },
