@@ -163,7 +163,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     return '已请求取消 #' + j.id.slice(0, 8);
   }
 
-  async function enqueue(input, owner = '', groupRef = '', stillCurrent) {
+  async function enqueue(input, owner = '', groupRef = '', stillCurrent, signal) {
     load();
     const current = generation;
     const cfg = config();
@@ -175,6 +175,8 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     let video;
     try { video = await resolve(input, client(cfg)); }
     catch (e) { throw new InputError(publicError(e)); }
+    // 只在交给后台之前跟随本轮工具取消。成功入队后聊天结束不影响下载。
+    if (signal?.aborted) throw new InputError('本轮调用已取消，没有新增下载任务');
     if (current !== generation) throw new InputError('插件已停止，请重新提交');
     if (stillCurrent && !stillCurrent()) throw new InputError('QQ 会话已改变，请重新提交');
     if (input.expectedCid && video.cid !== input.expectedCid) throw new InputError('这个分 P 的内容已变，请重新确认链接');
@@ -231,12 +233,14 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     return enqueue({ sources, requestedPage: body.page ? Number(body.page) : undefined, exact: null });
   }
 
-  async function qq(args, sessionId) {
+  async function qq(args, sessionId, signal) {
     try {
       const current = generation;
       const cfg = config();
       if (!sessionId || cfg.gateMode !== 'dsh-qq' || !cfg.qqBridgeDir) throw new InputError('需要通过 dsh-qq 核实主人身份');
+      if (signal?.aborted) throw new InputError('本轮调用已取消');
       const history = await gate(cfg).archiveMessages(sessionId, args.ownerText);
+      if (signal?.aborted) throw new InputError('本轮调用已取消');
       if (current !== generation) throw new InputError('插件已停止，请重新提交');
       if (!history) throw new InputError(cfg.archiveGroup ? '无法核实当前 QQ 会话或主人身份' : '当前仅支持主人私聊，可在保存视频设置里开启主人群聊指令');
       const groupRef = history.groupId ? digest('group:' + history.groupId) : '';
@@ -244,13 +248,16 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       if (live.gateMode !== 'dsh-qq' || live.qqBridgeDir !== cfg.qqBridgeDir) throw new InputError('QQ 会话已改变，请重新提交');
       if (groupRef && (!cfg.archiveGroup || !live.archiveGroup)) throw new InputError('群聊下载已关闭');
       const action = args.action;
-      if (action === 'save') return await enqueue(ownerRequest(history, 'save', Date.now(), args), history.owner, groupRef, history.stillCurrent);
+      if (action === 'save') return await enqueue(ownerRequest(history, 'save', Date.now(), args), history.owner, groupRef, history.stillCurrent, signal);
       if (action !== 'status' && action !== 'cancel') throw new InputError('请选择保存、查询或取消');
       const req = groupRef || action === 'cancel' ? ownerRequest(history, action, Date.now(), args) : null;
       load();
       const scoped = data.jobs.filter((j) => j.owner === history.owner && (!groupRef || j.groupRef === groupRef));
-      const named = req?.text.match(/#([a-f\d]{8})\b/i)?.[1]?.toLowerCase();
-      const id = String(args.id ?? '').replace(/^#/, '').toLowerCase();
+      const refs = new Set(Array.from(req?.text.matchAll(/#([a-f\d]{8})\b/gi) ?? [], (m) => m[1].toLowerCase()));
+      const [named] = refs;
+      const id = String(args.id ?? '').trim().replace(/^#/, '').toLowerCase();
+      if (args.id != null && !/^[a-f\d]{8}$/.test(id)) throw new InputError('请用 status 查询并填入完整的 8 位任务号');
+      if (refs.size > 1 || (named && id && named !== id)) throw new InputError('任务号不一致，请核对主人指定的任务');
       const jobs = scoped.filter((j) => (!named || j.id.startsWith(named)) && (!id || j.id.startsWith(id)));
       if (action === 'status') {
         if (groupRef) {
@@ -260,10 +267,10 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
         }
         return jobs.sort((a, b) => Number(busy(b)) - Number(busy(a))).slice(0, 6).map(summary).join('\n') || '没有找到下载任务';
       }
-      const candidates = scoped.filter(busy);
       const targets = jobs.filter(busy);
       if (groupRef && !targets.length) throw new InputError('本群没有可取消的对应任务');
-      if (targets.length !== 1 || (candidates.length > 1 && !named && !/^[\da-f]{8}$/.test(id))) throw new InputError('请先用 status 查询，再根据主人意图用 id 选择要取消的任务');
+      const hasVideoRef = args.url || videoSources(req.text).length;
+      if (targets.length !== 1 || (!named && !id && hasVideoRef)) throw new InputError('请先用 status 查询，再根据主人意图用 id 选择要取消的任务');
       const key = digest(req.key);
       if (data.used[key]) throw new InputError('已处理过这条取消请求');
       data.used[key] = Date.now();

@@ -154,8 +154,8 @@ export function toolSpecs(cfg = loadConfig(), stickers = loadStickers().list) {
       url: { type: 'string', description: 'save 时从当前 QQ 对话选中的视频链接、短链、BV 或 av 号。保留原始分享的标识；只有一条主人分享时可省略。' },
       page: { type: 'integer', description: '主人指定的分 P 序号，从 1 开始。未指定则省略。' },
       quality: { type: 'integer', description: '主人明确指定的画质数值，如 720、1080、2160。只说高清时省略，按设置取最佳画质。' },
-      ownerText: { type: 'string', description: '可选。群里有人插话或主人分条补字时，用主人原请求的文字定位，去掉 @，不要改写。' },
-      id: { type: 'string', description: '查询或取消时，根据上下文选择的任务号（不含 #）。' },
+      ownerText: { type: 'string', description: '可选。默认用最新消息。群里有人插话或主人分条补字时，填主人原请求的完整文字（去掉 @，保留错字），不要改写或猜测。' },
+      id: { type: 'string', description: '查询或取消时，使用工具返回的 8 位任务号。要取消且有多个任务时先查 status，再按主人意图选择。' },
     }),
     look: tool('bili_look', LOOK_DESCRIPTION, {
       url: { type: 'string', required: true, description: 'B站视频链接、b23.tv 短链、BV 号，或包含链接的分享文字' },
@@ -318,7 +318,7 @@ export async function apply(ctx) {
     reg(specs.comments, run(comments, 'bili-comments', '看评论'));
     reg(specs.surf, run(gated('surf', surf), 'bili-surf', '逛'));
     reg(specs.inbox, act(inboxTool, '看收件箱'), false);
-    reg(specs.saveVideo, async (args, exec) => ({ text: await archive.qq(args, sessionIdOf(exec)), images: [] }), false);
+    reg(specs.saveVideo, async (args, exec) => ({ text: await archive.qq(args, sessionIdOf(exec), exec?.signal), images: [] }), false);
     // 写操作不并发：额度、间隔、草稿编号都要按顺序算
     reg(specs.like, act(likeTool, '点赞'), false);
     reg(specs.fav, act(favTool, '收藏'), false);

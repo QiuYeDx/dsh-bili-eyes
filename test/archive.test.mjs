@@ -61,6 +61,37 @@ test('多条分享时模型可指定其中一条，拒绝会话外地址，实�
   assert.throws(() => pick(bvid), /主人本人/);
 });
 
+test('显式定位不能退回另一条消息，过期或失效的引用不能换成其他分享', () => {
+  const cmd = request('第一条我想留一份', { isOwner: true, atSelf: true });
+  const next = request('另一条', { id: '3', isOwner: true, at: now + 1000 });
+  const get = (messages, args, at = now + 2000) => ownerRequest({ owner, groupId: '81', messages }, 'save', at, args);
+  const original = { ownerText: cmd.text, url };
+  assert.throws(() => get([share, cmd], { ownerText: '模型自行转述', url }), /未定位/);
+  for (const change of [{ mentions: true }, { hasCard: true }, { text: 'https://example.org/' }, { reply: '1' }, { text: 'BV1SPaQ65Esg' }]) {
+    assert.throws(() => get([share, cmd, { ...next, ...change }], original), /未定位/);
+  }
+  assert.throws(() => get([share, cmd, next], original, now + 31000), /未定位/);
+  assert.throws(() => get([share, { ...cmd, reply: 'missing' }], original), /引用/);
+  assert.equal(get([share, cmd, next], original).key, get([share, cmd], original).key);
+});
+
+test('模型选择分 P 时合并相同目标，隔离无关坏链接并拒绝多目标参数', () => {
+  const other = 'https://www.bilibili.com/video/BV1SPaQ65Esg';
+  const select = (urls, args) => ownerRequest({ owner, messages: [
+    ...urls.map((text, i) => ({ id: 's' + i, text, at: now - 5000 + i })), request('想留中间那段'),
+  ] }, 'save', now, args);
+  const second = url + '?p=2';
+  assert.deepEqual(select([url, second], { url: bvid, page: 2 }).sources, [second]);
+  assert.deepEqual(select([url + '?p=1', second], { page: 2 }).sources, [second]);
+  assert.deepEqual(select([other + '?p=abc', second], { url: bvid }).sources, [second]);
+  assert.throws(() => select([other + '?p=abc'], { url: bvid }), /参数无效/);
+  assert.throws(() => select([url, other], { url: bvid + ' BV1SPaQ65Esg' }), /一个/);
+  assert.throws(() => select([second, other + '?p=1'], { page: 2 }), /多个候选/);
+  assert.throws(() => select([second], { page: 3 }), /不一致/);
+  assert.throws(() => select([second], { url: second, page: 3 }), /冲突/);
+  assert.throws(() => select([url], { page: true }), /正整数/);
+});
+
 test('截图场景：连续消息和补字沿用原请求，模型重试只建一个任务', async () => {
   const posted = { ...share, isOwner: true, cards: [], hasCard: false, text: url + '?spm_id_from=333.788&vd_source=demo' };
   const cmd = request('把这个下载一些', { isOwner: true, atSelf: true, mentions: true, at: now - 1000 });
@@ -113,7 +144,7 @@ test('真实适配器读取模拟私聊，过滤冒用消息和来自卡片标�
   assert.equal(calls, 1);
 });
 
-test('群指令使用真实会话、群号和发送者，群友卡片须主人明确引用', async () => {
+test('群指令核实会话、群号和发送者，群友卡片可以由模型按主人意图选择', async () => {
   const dir = path.join(tmp, 'qq-group');
   fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ownerQQ: owner }));
@@ -187,6 +218,55 @@ test('群指令使用真实会话、群号和发送者，群友卡片须主人�
   assert.equal(await dshQqGate({ ...groupCfg, archiveGroup: false }, { fetchImpl }).archiveMessages('g'), null);
 });
 
+test('模拟模型先取候选再选定群友分享，整条链路只解析匹配的消息，私密字段不回群', async () => {
+  const dir = path.join(tmp, 'model-roundtrip');
+  fs.mkdirSync(path.join(dir, 'state'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ ownerQQ: owner }));
+  fs.writeFileSync(path.join(dir, 'state/sessions.json'), JSON.stringify({ sessions: { 'group:81': 'session' } }));
+  const command = '第二个留着回家投屏看，给我清晰点';
+  const messages = ['https://b23.tv/abc123', url + '?p=2&vd_source=private-token', command, '哈哈'].map((text, i) => ({
+    group_id: 81, message_type: 'group', user_id: i === 2 ? owner : '88888', self_id: '77777',
+    message_id: i + 1, time: Math.floor(Date.now() / 1000) - 5 + i,
+    message: [...(i === 2 ? [{ type: 'at', data: { qq: '77777' } }] : []), { type: 'text', data: { text } }],
+  }));
+  const notices = [];
+  const gate = (cfg) => dshQqGate(cfg, { fetchImpl: async (endpoint, opts) => {
+    if (endpoint.endsWith('/get_group_msg_history')) return Response.json({ status: 'ok', data: { messages } });
+    assert.ok(endpoint.endsWith('/send_private_msg'));
+    notices.push(JSON.parse(opts.body));
+    return Response.json({ status: 'ok', data: {} });
+  } });
+  const seen = [], transfers = [];
+  const output = path.join(dir, 'fixture.mp4');
+  const q = createArchive({ config: () => ({ ...cfg, archiveGroup: true, qqBridgeDir: dir }), gate,
+    file: path.join(dir, 'index.json'), client: () => ({ ...client, view: async (target) => {
+      seen.push(target);
+      return { ...video, pages: [{ cid: 1 }, { cid: 2 }] };
+    } }),
+    transfer: async (job) => {
+      transfers.push([job.bvid, job.cid, job.exact]);
+      fs.writeFileSync(output, 'abcd');
+      return { file: output, bytes: 4, height: 1080 };
+    } });
+  const args = { action: 'save', ownerText: command, quality: 1080 };
+  const hint = await q.qq(args, 'session');
+  assert.match(hint, /abc123.*BV1xx411c7mD P2/);
+  assert.doesNotMatch(hint, /private-token/);
+  assert.equal(seen.length, 0);
+  const chosen = { ...args, url: bvid, page: 2 };
+  const result = await q.qq(chosen, 'session');
+  assert.match(result, /排队/);
+  assert.doesNotMatch(result, /秋夜|private-token|fixture/);
+  await q.idle();
+  assert.deepEqual(seen.map((t) => t.bvid), [bvid]);
+  assert.deepEqual(transfers, [[bvid, 2, 1080]]);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].user_id, Number(owner));
+  assert.match(notices[0].message, /fixture\.mp4/);
+  assert.match(await q.qq(chosen, 'session'), /已处理/);
+  assert.doesNotMatch(fs.readFileSync(path.join(dir, 'index.json'), 'utf8'), /private-token|投屏|https:/);
+});
+
 test('群聊读取期间关闭权限或解析期间会话换绑，拒绝提交', async () => {
   const live = { ...cfg, archiveGroup: true };
   let current = true;
@@ -201,6 +281,23 @@ test('群聊读取期间关闭权限或解析期间会话换绑，拒绝提交',
   live.archiveGroup = true;
   assert.match(await q.qq({ action: 'save' }, 'g'), /会话已改变/);
   assert.equal(q.snapshot().items.length, 0);
+});
+
+test('聊天工具取消时，尚在读取消息或解析视频的请求不能再进入后台', async () => {
+  const history = { owner, messages: [share, request('我想在电脑上留一份')] };
+  for (const phase of ['before', 'history', 'resolve']) {
+    const ctrl = new AbortController();
+    let runs = 0;
+    const gate = () => ({ archiveMessages: async () => { if (phase === 'history') ctrl.abort(); return history; } });
+    const q = createArchive({ config: () => cfg, gate, file: path.join(tmp, phase + '-abort.json'),
+      client: () => client, resolve: async () => { if (phase === 'resolve') ctrl.abort(); return video; },
+      transfer: async () => { runs++; } });
+    if (phase === 'before') ctrl.abort();
+    assert.match(await q.qq({ action: 'save', url }, 'pm', ctrl.signal), /取消/);
+    await q.idle();
+    assert.equal(runs, 0);
+    assert.equal(q.snapshot().items.length, 0);
+  }
 });
 
 test('不同群、主人私聊的任务相互隔离，群友不能查进度或取消，停用时不放行', async () => {
@@ -227,6 +324,12 @@ test('不同群、主人私聊的任务相互隔离，群友不能查进度或�
   assert.match(await call('81', 'cancel', id), /主人本人/);
   isOwner = true;
   assert.match(await call('82', 'cancel', id), /没有可取消/);
+  assert.match(await call('81', 'cancel', id.slice(0, 2)), /8 位任务号/);
+  text = '停一下 #' + id + ' #' + (id === '12345678' ? '87654321' : '12345678');
+  assert.match(await call('81', 'cancel', id), /任务号不一致/);
+  text = '把这个停一下 ' + url;
+  assert.match(await call('81', 'cancel'), /status/);
+  text = '帮我把这份停掉吧';
   assert.equal(q.snapshot().busy, true);
   assert.match(await call('81', 'cancel', id), /已请求取消/);
   await q.idle();
