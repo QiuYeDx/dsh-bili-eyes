@@ -22,7 +22,7 @@ export function ArchiveCard({ data, toast, go, reload }) {
     catch { toast('请选中下方路径手动复制', true); }
   };
   return h(Card, { title: '保存到电脑', aside: h(Btn, { onClick: () => go('settings', 'archive') }, '保存设置'),
-    desc: data.enabled ? '保存到 ' + data.directory + ' · 按日期归档，清缓存不会删除成品。' : '打开保存设置，选择目录并启用。支持主人 QQ 私聊和本机链接。' },
+    desc: data.enabled ? '保存到 ' + data.directory + ' · 按日期归档，清缓存不会删除成品。' : '打开保存设置，选择目录并启用。支持本机链接和 QQ 主人指令。' },
     data.error && h('div', { className: 'be-err' }, data.error),
     data.external && h('div', { className: 'be-faint' }, '另一实例正在下载，请在发起下载的任务中心操作。'),
     data.enabled && !data.external && h('div', { className: 'be-row' },

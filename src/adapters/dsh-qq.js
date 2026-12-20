@@ -141,28 +141,40 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
   };
 
   return {
-    // 下载核验需要保留仅含文字的请求。只读主人当前私聊，不混入群消息。
+    // 仅限存视频工具。会话和发言人分别核对，不能把整个群标成 trusted。
     async archiveMessages(sessionId) {
       const s = settings();
       const keys = Object.entries(readJson(path.join(dir, 'state', 'sessions.json')).sessions ?? {}).filter(([, id]) => id === sessionId);
-      if (!sessionId || !/^\d{5,12}$/.test(s.ownerQQ) || keys.length !== 1 || keys[0][0] !== 'private:' + s.ownerQQ) return null;
-      const history = await oneBot(s, 'get_friend_msg_history', { user_id: Number(s.ownerQQ), count: 40 });
+      if (!sessionId || !/^\d{5,12}$/.test(s.ownerQQ) || keys.length !== 1) return null;
+      const key = keys[0][0];
+      const groupId = key.match(/^group:([1-9]\d{0,14})$/)?.[1] ?? '';
+      if (groupId ? !cfg.archiveGroup : key !== 'private:' + s.ownerQQ) return null;
+      const history = groupId
+        ? await oneBot(s, 'get_group_msg_history', { group_id: Number(groupId), count: 60 })
+        : await oneBot(s, 'get_friend_msg_history', { user_id: Number(s.ownerQQ), count: 40 });
       const map = (m, lookup = false) => {
-        if (!m || m.group_id || ((lookup || m.message_type) && m.message_type !== 'private') ||
-            String(m.sender?.user_id ?? m.user_id) !== s.ownerQQ || m.message_id == null || !Array.isArray(m.message)) return null;
-        return { id: String(m.message_id), at: Number(m.time) * 1000, text: msgText(m),
+        if (!m || m.message_id == null || !Array.isArray(m.message)) return null;
+        const sender = String(m.sender?.user_id ?? m.user_id ?? '');
+        if (!sender || (m.user_id != null && sender !== String(m.user_id))) return null;
+        const isOwner = sender === s.ownerQQ;
+        if (groupId) {
+          if (String(m.group_id) !== groupId || (m.message_type && m.message_type !== 'group')) return null;
+          if (!lookup && sender === String(m.self_id)) return null;
+        } else if (!isOwner || m.group_id || ((lookup || m.message_type) && m.message_type !== 'private')) return null;
+        return { id: String(m.message_id), at: Number(m.time) * 1000, text: msgText(m), isOwner,
           reply: String(m.message.find((x) => x.type === 'reply')?.data?.id ?? ''),
           cards: m.message.filter((x) => x.type === 'json').flatMap(cardLinks),
           hasCard: m.message.some((x) => x.type === 'json'),
           otherMedia: m.message.some((x) => ['video', 'image', 'forward', 'mface', 'file'].includes(x.type)) };
       };
       const messages = (history?.messages ?? []).map((m) => map(m)).filter(Boolean).sort((a, b) => a.at - b.at);
-      const reply = messages.at(-1)?.reply;
+      const last = messages.at(-1);
+      const reply = last?.isOwner && last.reply;
       if (reply && /^-?\d+$/.test(reply) && !messages.some((m) => m.id === reply)) {
         const target = map(await oneBot(s, 'get_msg', { message_id: Number(reply) }).catch(() => null), true);
         if (target?.id === reply) messages.unshift(target);
       }
-      return { owner: s.ownerQQ, messages };
+      return { owner: s.ownerQQ, groupId, messages };
     },
     async archiveNotice(owner, text) {
       const s = settings();

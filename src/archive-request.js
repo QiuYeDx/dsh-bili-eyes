@@ -15,9 +15,9 @@ function pageNumber(s) {
 }
 
 export function archiveIntent(text) {
-  const t = plain(text).replace(/(?:下载|保存|下|存)(?:好了|完了?)(?:就|再)?(?:告诉我|通知我|叫我)(?:一声)?[!。~]*$/, '');
+  const t = plain(text).replace(/^(?:大肥鱼|小鲸鱼)[,\s]*/, '').replace(/(?:下载|保存|下|存)(?:好了|完了?)(?:就|再)?(?:告诉我|通知我|叫我)(?:一声)?[!。~]*$/, '');
   if (/^(?:请|帮我|麻烦|把|先|这个|刚才的|刚才那个|视频|\s)*(?:取消下载|停止下载|取消保存|别下了|不(?:要|用)下了|别存了|不用存了|取消任务)(?:\s*#?[a-f\d]{8})?\s*[吧啊呀啦。!]*$/i.test(t)) return 'cancel';
-  if (/进度|下(?:载)?好了|下载完|保存好|存好了|下完|到哪了|下好没|任务状态/.test(t)) return 'status';
+  if (/进度|下(?:载)?好[了没]|下载完|保存好|存好了|下完|到哪了|任务状态|下载状态|下得怎么样|下的怎么样/.test(t)) return 'status';
   // 只接受明确的动作和修饰语。咨询、引用他人说法、未知宾语不能凭一个「下载」授权。
   const command = t.replace(/(?:不用|不要|别|无需)(?:先)?看(?:视频)?了?/g, '')
     .replace(pagePattern, '').replace(qualityPattern, '').replace(/\d+\s*p/gi, '').replace(/[\s,。!、~]+/g, '');
@@ -51,21 +51,23 @@ function options(text) {
 export function ownerRequest(history, action, now = Date.now()) {
   const messages = history?.messages ?? [];
   const req = messages.at(-1);
+  if (history.groupId && !req?.isOwner) throw new InputError('群里只有主人本人能下令，请主人再说一次');
   if (!req?.id || !Number.isFinite(req.at) || now - req.at > 300000 || req.at > now + 5000 || archiveIntent(req.text) !== action)
-    throw new InputError('请主人在私聊中明确说要下载、查询或取消。不能用旧请求代替。');
-  const key = [history.owner, req.id, req.at].join('/');
+    throw new InputError('请主人在当前会话明确说要下载、查询或取消。不能用旧请求代替。');
+  const key = [history.owner, ...(history.groupId ? ['group', history.groupId] : []), req.id, req.at].join('/');
   if (action !== 'save') return { key, text: req.text };
   const take = (m) => m ? videoSources(m.text, m.cards) : [];
   const sources = take(req);
   if (req.reply) {
     const target = messages.find((m) => m.id === req.reply && m.at <= req.at && m.id !== req.id);
     const replied = take(target);
-    if (!replied.length) throw new InputError('引用中没有可核实的主人分享，请补发视频链接和下载要求');
+    if (!replied.length) throw new InputError('引用中没有可核实的同会话视频，请补发视频链接和下载要求');
     sources.push(...replied);
   } else if (!sources.length && !req.hasCard && !req.otherMedia && !/https?:\/\//i.test(req.text)) {
     const recent = messages.slice(0, -1).filter((m) => m.at >= req.at - 300000 && m.at <= req.at);
     const choices = recent.filter((m) => m.hasCard || m.otherMedia || /https?:\/\//i.test(m.text) || take(m).length);
     if (choices.length > 1) throw new InputError('最近有多个候选，请引用要下载的那条视频再说「下载这个」');
+    if (history.groupId && choices.length && !choices[0].isOwner) throw new InputError('请主人直接引用群友分享的视频说「下载这个」');
     sources.push(...take(choices[0]));
   }
   if (!sources.length) throw new InputError('没有找到你分享的 B 站视频，请附上链接再说「下载这个」');

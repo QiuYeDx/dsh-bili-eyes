@@ -16,6 +16,8 @@ const digest = (s) => createHash('sha256').update(s).digest('hex');
 const publicError = (e) => e instanceof InputError ? e.message : '无法获取或保存视频，请检查网络、账号权限和磁盘目录';
 const size = (n) => (n / 1048576).toFixed(1) + ' MiB';
 const matching = (a, b) => a.bvid === b.bvid && a.cid === b.cid;
+// 群内结果不包含标题、目录、真实文件名、错误详情或其他会话信息。
+const groupSummary = (j) => ['#' + j.id.slice(0, 8), label[j.state], j.height && j.height + 'p', j.bytes && size(j.bytes)].filter(Boolean).join(' · ');
 const summary = (j) => [
   '#' + j.id.slice(0, 8), '《' + j.title + '》' + (j.pages > 1 ? ' P' + j.page : ''), label[j.state],
   j.height && j.height + 'p', j.bytes && size(j.bytes), j.error, j.state === 'done' && j.file,
@@ -102,7 +104,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     const cfg = config();
     try { load(); } catch { return { enabled: false, error: '下载任务索引读取失败', items: [] }; }
     return { enabled: cfg.archiveOn, directory: cfg.archiveDir, busy: data.jobs.some(busy), external: !lock.held && data.jobs.some(busy),
-      items: data.jobs.slice(0, 50).map(({ owner, root, identity, ...job }) => ({ ...job, label: label[job.state], active: busy(job) })) };
+      items: data.jobs.slice(0, 50).map(({ owner, root, identity, groupRef, ...job }) => ({ ...job, label: label[job.state], active: busy(job) })) };
   }
 
   async function notify(j) {
@@ -125,6 +127,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       persist();
       try {
         if (checkArchive(cfg) !== j.root || cfg.archiveQuality !== j.ceiling) throw new InputError('保存目录或画质已更改，请重新提交');
+        if (j.groupRef && (!cfg.archiveGroup || cfg.gateMode !== 'dsh-qq')) throw new InputError('群聊下载已关闭');
         const result = await transfer(j, cfg, { client: client(cfg), signal: AbortSignal.any([stop.signal, AbortSignal.timeout(3600000)]),
           update: (fields) => { Object.assign(j, fields); if (fields.state) persist(); } });
         const st = fs.lstatSync(result.file);
@@ -160,7 +163,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     return '已请求取消 #' + j.id.slice(0, 8);
   }
 
-  async function enqueue(input, owner = '') {
+  async function enqueue(input, owner = '', groupRef = '') {
     load();
     const current = generation;
     const cfg = config();
@@ -175,19 +178,19 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     if (current !== generation) throw new InputError('插件已停止，请重新提交');
     if (input.expectedCid && video.cid !== input.expectedCid) throw new InputError('这个分 P 的内容已变，请重新确认链接');
     const live = config();
-    if (checkArchive(live) !== root || live.archiveQuality !== cfg.archiveQuality ||
+    if (checkArchive(live) !== root || live.archiveQuality !== cfg.archiveQuality || (groupRef && !live.archiveGroup) ||
         (owner && (live.gateMode !== 'dsh-qq' || live.qqBridgeDir !== cfg.qqBridgeDir))) throw new InputError('保存配置已改变，请重新提交');
     const fresh = !lock.held;
     lock.acquire();
     try {
       if (fresh) load(true);
-      return submit(video, owner, root, cfg, key);
+      return submit(video, owner, root, cfg, key, groupRef);
     } finally {
       if (!running) lock.release();
     }
   }
 
-  function submit(video, owner, root, cfg, key) {
+  function submit(video, owner, root, cfg, key, groupRef) {
     if (key && data.used[key]) return '此请求已处理，请查进度或重新发起';
     const existing = data.jobs.find((j) => {
       if (j.root !== root || !matching(j, video)) return false;
@@ -197,7 +200,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       return j.state === 'done' && suitable && present(j);
     });
     if (!existing && data.jobs.filter(busy).length >= 6) throw new InputError('下载队列已满，请稍后再试');
-    const j = existing ?? { ...video, id: randomUUID(), owner, root, ceiling: cfg.archiveQuality, state: 'waiting', at: Date.now() };
+    const j = existing ?? { ...video, id: randomUUID(), owner, groupRef, root, ceiling: cfg.archiveQuality, state: 'waiting', at: Date.now() };
     if (!existing) data.jobs.unshift(j);
     for (const [k, at] of Object.entries(data.used)) if (Date.now() - at > 86400000) delete data.used[k];
     if (key) data.used[key] = Date.now();
@@ -207,6 +210,10 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       throw new InputError('无法写入下载任务记录');
     }
     if (!existing) start();
+    if (groupRef) {
+      if (j.owner !== owner || j.groupRef !== groupRef) return '已处理这条保存请求，无需重复下载。';
+      return groupSummary(j);
+    }
     return (existing ? '没有重复下载。' : '') + summary(j);
   }
 
@@ -227,20 +234,32 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     try {
       const current = generation;
       const cfg = config();
-      if (!sessionId || cfg.gateMode !== 'dsh-qq' || !cfg.qqBridgeDir) throw new InputError('仅支持 dsh-qq 主人私聊');
+      if (!sessionId || cfg.gateMode !== 'dsh-qq' || !cfg.qqBridgeDir) throw new InputError('需要通过 dsh-qq 核实主人身份');
       const history = await gate(cfg).archiveMessages(sessionId);
       if (current !== generation) throw new InputError('插件已停止，请重新提交');
-      if (!history) throw new InputError('仅支持主人私聊，无法核实当前会话');
+      if (!history) throw new InputError(cfg.archiveGroup ? '无法核实当前 QQ 会话或主人身份' : '当前仅支持主人私聊，可在保存视频设置里开启主人群聊指令');
+      const groupRef = history.groupId ? digest('group:' + history.groupId) : '';
+      if (groupRef && !cfg.archiveGroup) throw new InputError('群聊下载已关闭');
       const action = args.action;
-      if (action === 'save') return await enqueue(ownerRequest(history, 'save'), history.owner);
+      if (action === 'save') return await enqueue(ownerRequest(history, 'save'), history.owner, groupRef);
+      if (action !== 'status' && action !== 'cancel') throw new InputError('请选择保存、查询或取消');
+      const req = groupRef || action === 'cancel' ? ownerRequest(history, action) : null;
       load();
-      const jobs = data.jobs.filter((x) => x.owner === history.owner && (!args.id || x.id.startsWith(args.id)));
-      if (action === 'status') return jobs.sort((a, b) => Number(busy(b)) - Number(busy(a))).slice(0, 6).map(summary).join('\n') || '没有找到下载任务';
-      if (action !== 'cancel') throw new InputError('请选择保存、查询或取消');
-      const req = ownerRequest(history, 'cancel');
-      const named = req.text.match(/#?([a-f\d]{8})\b/i)?.[1]?.toLowerCase();
-      const candidates = data.jobs.filter((j) => j.owner === history.owner && busy(j));
-      const targets = candidates.filter((j) => (!named || j.id.startsWith(named)) && (!args.id || j.id.startsWith(args.id)));
+      const scoped = data.jobs.filter((j) => j.owner === history.owner && (!groupRef || j.groupRef === groupRef));
+      const named = req?.text.match(/#?([a-f\d]{8})\b/i)?.[1]?.toLowerCase();
+      const id = String(args.id ?? '').replace(/^#/, '').toLowerCase();
+      const jobs = scoped.filter((j) => (!named || j.id.startsWith(named)) && (!id || j.id.startsWith(id)));
+      if (action === 'status') {
+        if (groupRef) {
+          const active = jobs.filter(busy);
+          const visible = active.length ? active : jobs.slice(0, 1);
+          return visible.map(groupSummary).join('\n') || '本群没有找到对应下载任务';
+        }
+        return jobs.sort((a, b) => Number(busy(b)) - Number(busy(a))).slice(0, 6).map(summary).join('\n') || '没有找到下载任务';
+      }
+      const candidates = scoped.filter(busy);
+      const targets = jobs.filter(busy);
+      if (groupRef && !targets.length) throw new InputError('本群没有可取消的对应任务');
       if (targets.length !== 1 || (candidates.length > 1 && !named)) throw new InputError('请先查询进度，再说「取消下载 #任务号」');
       const key = digest(req.key);
       if (data.used[key]) throw new InputError('已处理过这条取消请求');

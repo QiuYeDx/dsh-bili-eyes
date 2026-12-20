@@ -45,7 +45,7 @@ const groupPanel = (groups, extra) => function Panel(props) { return h(React.Fra
 const SETTINGS_SUBS = [
   ['index', '全部设置', SettingsIndex],
   ['watch', '看视频', groupPanel([GROUPS[0]])],
-  ['archive', '保存视频', groupPanel([['archive', '保存到电脑', '在任务中心粘贴视频链接，或在 QQ 私聊分享视频后说「帮我下载」。仅保存有权下载的内容。']])],
+  ['archive', '保存视频', groupPanel([['archive', '保存到电脑', '在任务中心粘贴视频链接，或在 QQ 分享视频后说「帮我下载」。仅保存有权下载的内容。']])],
   ['limits', '限额', groupPanel([GROUPS[1]], QueueCard)],
   ['budget', '模型预算', groupPanel([['budget', '预算与单价', '按本机日期统计。单圈预算涵盖挑选、探索、总结和自己逛的互动决策。费用按当前填写的单价回算。']])],
   ['storage', '存储', groupPanel([GROUPS[2]], CacheCard)],
