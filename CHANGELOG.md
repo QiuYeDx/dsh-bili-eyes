@@ -3,7 +3,7 @@
 这个文件记录 dsh-bili-eyes（B站伙伴）每个版本的变化，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 还没发布的改动写在最上面标着「（未发布）」的那一节，发版时换成日期，底下的链接改成指向 tag。
 
-## [0.11.0] - 未发布
+## [0.11.0] - 2026-12-21
 
 ### 新增
 
@@ -17,6 +17,7 @@
 - 模型提供的原话无法定位时，不再代用最新消息。合并同一视频同一分 P 的重复候选，隔离其他无效链接。取消任务会核对完整任务号，聊天工具在入队前中止时不再新增下载。
 - 核对消息期间切换群聊、关闭权限或更换主人时停止处理。保留短链上的分 P，遇到跳转结果冲突时先询问。
 - 防止预览页清理 DSH 正在下载的文件。重试前核对分 P，重新保存时识别被替换的同名文件，完成前分别校验音轨和画面时长。
+- QQ 查重时不透露本机任务或其他主人的任务信息。取消请求中写了不完整的任务号时，不再默认取消唯一活动任务。
 
 ## [0.10.0] - 2026-12-19
 
@@ -268,7 +269,7 @@
 
 - `bili_look` / `bili_look_zoom`：看 B站视频。分镜图（格号烧在图上）+ 每格的时间和台词 + 标题、UP、标签、简介、热评、弹幕热词和最密集的时段；放大看某几秒。只读，只认 B站。
 
-[0.11.0]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.10.0...main
+[0.11.0]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.8.3...v0.10.0
 [0.8.3]: https://github.com/QiuYeDx/dsh-bili-eyes/releases/tag/v0.8.3
 [0.8.2]: https://github.com/QiuYeDx/dsh-bili-eyes/releases/tag/v0.8.2

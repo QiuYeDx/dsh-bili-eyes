@@ -16,6 +16,9 @@ const digest = (s) => createHash('sha256').update(s).digest('hex');
 const publicError = (e) => e instanceof InputError ? e.message : '无法获取或保存视频，请检查网络、账号权限和磁盘目录';
 const size = (n) => (n / 1048576).toFixed(1) + ' MiB';
 const matching = (a, b) => a.bvid === b.bvid && a.cid === b.cid;
+// 复用已有文件不代表有权读取原任务。私聊只看本人的 QQ 任务，群里还要同群。
+const visibleTo = (job, owner, groupRef) => !!owner && job.owner === owner && (!groupRef || job.groupRef === groupRef);
+const taskId = /^[a-f\d]{8}$/;
 // 群内结果不包含标题、目录、真实文件名、错误详情或其他会话信息。
 const groupSummary = (j) => ['#' + j.id.slice(0, 8), label[j.state], j.height && j.height + 'p', j.bytes && size(j.bytes)].filter(Boolean).join(' · ');
 // 给模型的是某一时刻的事实。未完成时不预测发出消息时的状态。
@@ -258,7 +261,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     }
     const wait = owner && !existing && !running && replyWindowMs > 0;
     if (!existing) start();
-    if (groupRef && (j.owner !== owner || j.groupRef !== groupRef)) return '已处理这条保存请求，无需重复下载。';
+    if (owner && !visibleTo(j, owner, groupRef)) return JSON.stringify({ duplicate: true, submitted: false });
     if (wait) return waitForResult(j, signal);
     if (owner) return saveResult(j, !!groupRef, !!existing);
     return (existing ? '没有重复下载。' : '') + summary(j);
@@ -296,11 +299,18 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       if (action !== 'status' && action !== 'cancel') throw new InputError('请选择保存、查询或取消');
       const req = groupRef || action === 'cancel' ? ownerRequest(history, action, Date.now(), args) : null;
       load();
-      const scoped = data.jobs.filter((j) => j.owner === history.owner && (!groupRef || j.groupRef === groupRef));
-      const refs = new Set(Array.from(req?.text.matchAll(/#([a-f\d]{8})\b/gi) ?? [], (m) => m[1].toLowerCase()));
+      const scoped = data.jobs.filter((j) => visibleTo(j, history.owner, groupRef));
+      // 明写了 #编号 却不完整时，不能回退成「取消唯一活动任务」。忽略链接自己的片段。
+      const text = req?.text.normalize('NFKC').replace(/https?:\/\/\S+/gi, ' ') ?? '';
+      const refs = new Set();
+      for (const [, ref] of text.matchAll(/#\s*([a-z\d_]+)/gi)) {
+        const value = ref.toLowerCase();
+        if (taskId.test(value)) refs.add(value);
+        else if (action === 'cancel') throw new InputError('请用 status 查询并填入完整的 8 位任务号');
+      }
       const [named] = refs;
       const id = String(args.id ?? '').trim().replace(/^#/, '').toLowerCase();
-      if (args.id != null && !/^[a-f\d]{8}$/.test(id)) throw new InputError('请用 status 查询并填入完整的 8 位任务号');
+      if (args.id != null && !taskId.test(id)) throw new InputError('请用 status 查询并填入完整的 8 位任务号');
       if (refs.size > 1 || (named && id && named !== id)) throw new InputError('任务号不一致，请核对主人指定的任务');
       const jobs = scoped.filter((j) => (!named || j.id.startsWith(named)) && (!id || j.id.startsWith(id)));
       if (action === 'status') {

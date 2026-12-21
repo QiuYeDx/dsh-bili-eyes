@@ -468,6 +468,26 @@ test('群里保存完成只返回简短状态，私聊给出位置，同一原�
   assert.match(await q.qq({ action: 'status' }, '82'), /没有找到/);
 });
 
+test('私聊查重不能拿到本机任务或上一位主人的文件和任务号', async () => {
+  for (const origin of ['local', 'previous']) {
+    const gate = () => ({ archiveMessages: async (sid) => ({ owner: sid === 'previous' ? '654321' : owner,
+      messages: [share, request('保存一下')] }) });
+    const q = createArchive({ file: path.join(tmp, origin + '.json'), config: () => cfg, gate, client: () => client,
+      transfer: async (j) => {
+        const file = path.join(tmp, j.id + '.mp4');
+        fs.writeFileSync(file, 'abcd');
+        return { file, bytes: 4, height: 720 };
+      } });
+    if (origin === 'local') await q.local({ operation: 'save', url });
+    else await q.qq({ action: 'save' }, origin);
+    await q.idle();
+    const result = await q.qq({ action: 'save' }, 'pm');
+    assert.deepEqual(JSON.parse(result), { duplicate: true, submitted: false });
+    assert.equal(q.snapshot().items.length, 1);
+    assert.match(await q.qq({ action: 'status' }, 'pm'), /没有找到/);
+  }
+});
+
 test('链接、短链与分 P 严格选择', async () => {
   const multi = { ...client, view: async () => ({ ...video, pages: [{ cid: 1 }, { cid: 2 }] }) };
   const target = (s, requestedPage) => archiveTarget({ sources: [s], requestedPage }, multi);
@@ -636,7 +656,13 @@ test('QQ 查询与取消必须匹配私聊任务，不能靠模型指定别的�
   assert.ok(q.snapshot().busy, '查询只读，不改变下载状态');
   messages = [request('取消下载 #' + (id === '10000000' ? '20000000' : '10000000'), { id: '4' })];
   assert.doesNotMatch(await q.qq({ action: 'cancel', id }, 'pm'), /已请求/);
-  messages = [request('取消下载 #' + id, { id: '5' })];
+  for (const ref of ['#' + id.slice(0, 4), '＃' + id + '0', '#12zz5678', '# ' + id.slice(0, 6)]) {
+    messages = [request('取消下载 ' + ref, { id: 'bad-id' })];
+    assert.match(await q.qq({ action: 'cancel' }, 'pm'), /8 位任务号/);
+    assert.match(await q.qq({ action: 'cancel', id }, 'pm'), /8 位任务号/);
+    assert.equal(q.snapshot().busy, true);
+  }
+  messages = [request('取消下载 ＃' + id.toUpperCase(), { id: '5' })];
   assert.match(await q.qq({ action: 'cancel' }, 'pm'), /已请求/);
   await q.idle();
   assert.equal(q.snapshot().items[0].state, 'cancelled');
