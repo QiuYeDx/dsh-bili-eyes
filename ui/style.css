@@ -263,6 +263,12 @@ background:var(--b1) no-repeat right 9px center/9px 6px;color:var(--t2);transiti
 .be-setting-link small{display:block;color:var(--t2);font-size:12px;margin-top:3px;overflow-wrap:anywhere}
 .be-task{padding:15px 0;border-top:1px solid var(--bd)}
 .be-task:last-child{padding-bottom:2px}
+.be-download{display:grid;gap:6px;overflow-wrap:anywhere;grid-template-columns:minmax(0,1fr)}
+.be-download .be-task-top strong{flex:1 1 210px;min-width:0}
+.be-download-path{user-select:text;color:var(--t2);font-size:12px;line-height:1.5}
+.be-clear-history{display:grid;gap:8px;flex:1 1 100%;font-size:13px;line-height:1.6;color:var(--t2);border-radius:var(--rs);background:var(--b2);padding:12px}
+.be-clear-history strong{color:var(--t1)}
+.be-clear-history .be-row{justify-content:flex-end}
 .be-task-top,.be-task-data{display:flex;align-items:center;justify-content:space-between;gap:6px 16px;flex-wrap:wrap}
 .be-task .be-row{gap:8px 12px}
 .be-task-data{font-size:13px;color:var(--t2);justify-content:flex-start;align-items:baseline;font-variant-numeric:tabular-nums;margin-top:7px}

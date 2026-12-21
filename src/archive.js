@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { DATA_DIR, loadConfig } from './config.js';
 import { makeClient } from './look.js';
@@ -22,10 +23,11 @@ const taskId = /^[a-f\d]{8}$/;
 // 群内结果不包含标题、目录、真实文件名、错误详情或其他会话信息。
 const groupSummary = (j) => ['#' + j.id.slice(0, 8), label[j.state], j.height && j.height + 'p', j.bytes && size(j.bytes)].filter(Boolean).join(' · ');
 // 给模型的是某一时刻的事实。未完成时不预测发出消息时的状态。
-function saveResult(j, group, duplicate = false) {
+function saveResult(j, group, duplicate = false, notifications = false) {
   return JSON.stringify({
     id: j.id.slice(0, 8), state: j.state, phase: label[j.state], final: !busy(j),
     observedAt: new Date().toISOString(), duplicate, height: j.height, bytes: j.bytes,
+    ...(!duplicate && busy(j) ? { privateNoticeEnabled: notifications } : {}),
     ...(group ? {} : { title: j.title, page: j.page, file: j.state === 'done' ? j.file : undefined, error: j.error }),
   });
 }
@@ -80,7 +82,16 @@ function queueLock(file) {
   };
 }
 
-export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), config = loadConfig, replyWindowMs = 2500,
+function openDirectory(dir) {
+  return new Promise((resolve, reject) => {
+    const command = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+    const child = spawn(command, [dir], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.once('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(); });
+  });
+}
+
+export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), config = loadConfig, replyWindowMs = 8000, openDir = openDirectory,
   client = (cfg) => makeClient(cfg).client, gate = dshQqGate, transfer = saveMedia, resolve = archiveTarget } = {}) {
   let data, running, controller, notifying;
   const lock = queueLock(file);
@@ -93,7 +104,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
         clearTimeout(timer);
         signal?.removeEventListener('abort', finish);
         replies.delete(j);
-        resolve(saveResult(j, !!j.groupRef));
+        resolve(saveResult(j, !!j.groupRef, false, config().archiveNotify));
       };
       const timer = setTimeout(finish, replyWindowMs);
       replies.set(j, finish);
@@ -109,29 +120,109 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       fs.renameSync(tmp, file);
     } finally { fs.rmSync(tmp, { force: true }); }
   };
-  function load(recover = false) {
-    if (lock.held && !recover) return;
+  function load(mode = 'read') {
+    if (lock.held && mode === 'read') return;
+    const recover = mode === 'recover';
     const next = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { jobs: [], used: {} };
     if (!Array.isArray(next.jobs) || next.jobs.some((j) => !j || typeof j.id !== 'string' || !Object.hasOwn(label, j.state)) ||
         !next.used || typeof next.used !== 'object' || Array.isArray(next.used)) throw new InputError('下载任务索引损坏，请检查本机存储');
     const interrupted = lock.occupied() ? [] : next.jobs.filter(busy);
-    const root = recover && interrupted.length ? checkArchive(config()) : null;
+    // 编辑历史时不操作磁盘上的媒体。把崩溃残留的清理凭据与可删除的记录分开，
+    // 只保存目录摘要和 UUID。恢复时只从重新验证过的配置取得实际目录。
+    const pending = Array.isArray(next.pendingCleanup) ? next.pendingCleanup : [];
+    const hadPending = pending.length > 0;
     for (const j of interrupted) {
       j.state = 'interrupted';
       j.error = '上次未完成，可手动重试';
-      if (recover && /^[\da-f-]{36}$/.test(j.id) && j.root === root) {
-        try { cleanWork(path.join(j.root, '.bili-save-' + j.id)); } catch { /* 下次重试用新任务号 */ }
-      }
+      if (mode !== 'read' && typeof j.root === 'string') pending.push({ id: j.id, rootHash: digest(j.root) });
+    }
+    if (mode !== 'read' && pending.length) {
+      const root = recover ? checkArchive(config()) : null;
+      const rootHash = root && digest(root);
+      next.pendingCleanup = pending.filter((entry) => {
+        if (typeof entry?.id !== 'string' || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(entry.id) ||
+            typeof entry.rootHash !== 'string' || !/^[a-f\d]{64}$/.test(entry.rootHash)) return false;
+        if (entry.rootHash !== rootHash) return true;
+        try { cleanWork(path.join(root, '.bili-save-' + entry.id)); return false; }
+        catch { return true; }
+      });
+      if (!next.pendingCleanup.length) delete next.pendingCleanup;
     }
     data = next;
-    if (recover && interrupted.length) persist();
+    if (recover && (interrupted.length || hadPending)) persist();
   }
 
-  function snapshot() {
+  // 清空针对所有页的已结束任务。确认后若清理范围变化，请用户重新核对数量。
+  function historyScope() {
+    const ids = data.jobs.filter((j) => !busy(j)).map((j) => j.id);
+    return { historyCount: ids.length, historyRevision: digest(JSON.stringify(ids)) };
+  }
+
+  function deleteHistory({ operation, id, revision }) {
+    const fresh = !lock.held;
+    lock.acquire();
+    try {
+      // 其他实例可能在上次读取后更新了索引。当前进程在下载时必须保留活跃任务的对象引用。
+      if (fresh) load('edit');
+      const before = data.jobs;
+      let keep;
+      if (operation === 'clearHistory') {
+        if (revision !== historyScope().historyRevision) throw new InputError('下载记录已变化，请刷新后重新确认');
+        keep = before.filter(busy);
+      } else {
+        const target = before.find((j) => j.id === id);
+        if (!target) throw new InputError('找不到这条下载记录，请刷新后重试');
+        if (busy(target)) throw new InputError('无法删除进行中的任务，请先取消或等它结束');
+        keep = before.filter((j) => j !== target);
+      }
+      const count = before.length - keep.length;
+      if (!count) return '没有可清除的下载记录';
+      // 只更新任务索引。不动文件、QQ 消息防重记录或活动队列。
+      data.jobs = keep;
+      try { persist(); }
+      catch { data.jobs = before; throw new InputError('删除记录失败，请检查磁盘空间与权限'); }
+      return '已删除 ' + count + ' 条下载记录，视频文件已保留';
+    } finally {
+      releaseIfIdle();
+    }
+  }
+
+  function snapshot({ filter = '', query = '', offset = 0, limit = 50 } = {}) {
     const cfg = config();
     try { load(); } catch { return { enabled: false, error: '下载任务索引读取失败', items: [] }; }
-    return { enabled: cfg.archiveOn, directory: cfg.archiveDir, busy: data.jobs.some(busy), external: !lock.held && data.jobs.some(busy),
-      items: data.jobs.slice(0, 50).map(({ owner, root, identity, groupRef, ...job }) => ({ ...job, label: label[job.state], active: busy(job) })) };
+    const needle = query.trim().toLowerCase().replace(/^#/, '');
+    const jobs = data.jobs.filter((j) => {
+      if (filter === 'active' && !busy(j)) return false;
+      if (filter === 'done' && j.state !== 'done') return false;
+      if (filter === 'other' && (busy(j) || j.state === 'done')) return false;
+      return !needle || [j.title, j.part, j.bvid, j.id.slice(0, 8)].some((s) => s?.toLowerCase().includes(needle));
+    });
+    const active = data.jobs.some(busy);
+    const lastPage = Math.floor(Math.max(0, jobs.length - 1) / limit) * limit;
+    const start = Number.isSafeInteger(offset) && offset > 0 ? Math.min(offset, lastPage) : 0;
+    return { enabled: cfg.archiveOn, directory: cfg.archiveDir, busy: active, external: lock.occupied(),
+      total: jobs.length, offset: start, ...historyScope(),
+      items: jobs.slice(start, start + limit).map(({ owner, root, identity, groupRef, ...job }) => ({
+        ...job, label: label[job.state], active: busy(job),
+        source: groupRef ? 'QQ 群聊' : owner ? 'QQ 私聊' : '本机',
+      })) };
+  }
+
+  async function openFolder(id) {
+    // 仅接受任务号。打开已配置的本机目录或其实际日期子目录，不执行文件。
+    const root = checkArchive({ ...config(), archiveOn: true });
+    let dir = root;
+    if (id != null) {
+      const j = data.jobs.find((x) => x.id === id && x.state === 'done');
+      if (!j?.file) throw new InputError('找不到已保存的任务');
+      dir = path.dirname(j.file);
+      if (j.root !== root || path.dirname(dir) !== root || !/^\d{4}-\d\d-\d\d$/.test(path.basename(dir)))
+        throw new InputError('保存目录已改变，请复制原文件路径查看');
+    }
+    if (!fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() || fs.realpathSync(dir) !== dir)
+      throw new InputError('保存目录不存在或已移动，请检查保存位置');
+    await openDir(dir);
+    return '已请求打开文件夹';
   }
 
   async function notify(j) {
@@ -152,7 +243,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
   function queueNotice(j) {
     const current = generation;
     const next = (notifying ?? Promise.resolve()).then(() => {
-      if (generation === current) return notify(j);
+      if (generation === current && data.jobs.includes(j)) return notify(j);
     }).catch(() => { j.notice = 'failed'; }).finally(() => {
       if (notifying === next) notifying = null;
       releaseIfIdle();
@@ -181,6 +272,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
         j.error = stop.signal.aborted ? '' : publicError(e);
       }
       controller = null;
+      j.finishedAt = Date.now();
       persist();
       const reply = replies.get(j);
       reply?.();
@@ -205,7 +297,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     if (!lock.held) throw new InputError('当前实例没有可取消的任务');
     const j = data.jobs.find((x) => x.id === id && busy(x));
     if (!j) throw new InputError('没有找到可取消的任务');
-    if (j.state === 'waiting') { j.state = 'cancelled'; persist(); replies.get(j)?.(); }
+    if (j.state === 'waiting') { j.state = 'cancelled'; j.finishedAt = Date.now(); persist(); replies.get(j)?.(); }
     else controller?.abort();
     return '已请求取消 #' + j.id.slice(0, 8);
   }
@@ -233,7 +325,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     const fresh = !lock.held;
     lock.acquire();
     try {
-      if (fresh) load(true);
+      if (fresh) load('recover');
       return submit(video, owner, root, cfg, key, groupRef, signal);
     } finally {
       releaseIfIdle();
@@ -263,12 +355,17 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     if (!existing) start();
     if (owner && !visibleTo(j, owner, groupRef)) return JSON.stringify({ duplicate: true, submitted: false });
     if (wait) return waitForResult(j, signal);
-    if (owner) return saveResult(j, !!groupRef, !!existing);
+    if (owner) return saveResult(j, !!groupRef, !!existing, cfg.archiveNotify);
     return (existing ? '没有重复下载。' : '') + summary(j);
   }
 
   async function local(body) {
+    if (body.operation === 'removeHistory' || body.operation === 'clearHistory') return deleteHistory(body);
     load();
+    if (body.operation === 'openFolder') {
+      if (body.path != null || body.file != null || body.directory != null) throw new InputError('打开目录只接受任务号');
+      return openFolder(body.id);
+    }
     if (body.operation === 'cancel') return cancel(body.id);
     if (body.operation === 'retry') {
       const j = data.jobs.find((x) => x.id === body.id && ['failed', 'cancelled', 'interrupted'].includes(x.state));
@@ -295,7 +392,15 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       if (live.gateMode !== 'dsh-qq' || live.qqBridgeDir !== cfg.qqBridgeDir) throw new InputError('QQ 会话已改变，请重新提交');
       if (groupRef && (!cfg.archiveGroup || !live.archiveGroup)) throw new InputError('群聊下载已关闭');
       const action = args.action;
-      if (action === 'save') return await enqueue(ownerRequest(history, 'save', Date.now(), args), history.owner, groupRef, history.stillCurrent, signal);
+      if (action === 'save') {
+        const result = await enqueue(ownerRequest(history, 'save', Date.now(), args), history.owner, groupRef, history.stillCurrent, signal);
+        // 入队后聊天可能还会等待数秒。已接单的任务继续执行，结果只能返回原授权会话。
+        const latest = config();
+        if (current !== generation || latest.gateMode !== 'dsh-qq' || latest.qqBridgeDir !== cfg.qqBridgeDir ||
+            (history.stillCurrent && !history.stillCurrent())) throw new InputError('QQ 会话已改变，未返回任务详情');
+        if (groupRef && !latest.archiveGroup) throw new InputError('群聊下载已关闭，未返回任务详情');
+        return result;
+      }
       if (action !== 'status' && action !== 'cancel') throw new InputError('请选择保存、查询或取消');
       const req = groupRef || action === 'cancel' ? ownerRequest(history, action, Date.now(), args) : null;
       load();

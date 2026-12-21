@@ -11,6 +11,39 @@ const { dshQqGate, bridgeSettings } = await import('../src/adapters/dsh-qq.js');
 const { patchStatus, applyPatches, findBridgeDirs, bridgeDirOf, patchCheck } = await import('../src/adapters/dsh-qq-patch.js');
 const { gateKind, sessionContext } = await import('../src/gate.js');
 const { DEFAULTS } = await import('../src/config.js');
+const { createArchiveDelivery, archiveWaitPatch } = await import('../src/adapters/archive-wait.js');
+
+test('桥接在主人私聊等待时交接多个保存结果；别人的会话、预回复和无令牌请求不能取走', () => {
+  const store = () => {
+    const list = new Map();
+    return { add: (_, note) => list.set(note.taskId, note), peek: () => [...list.values()],
+      take() { const items = this.peek(); list.clear(); return items; } };
+  };
+  const key = 'private:12345';
+  let owner = key;
+  const delivery = createArchiveDelivery(store, () => owner);
+  const note = (id) => ({ taskId: 18, name: 'B站视频保存结果', instruction: '核实结果\n【保存任务号】\n' + id });
+  assert.equal(delivery.add('group:1', note('12345678')), false);
+  assert.equal(delivery.add(key, note('xx')), false);
+  assert.equal(delivery.add(key, { ...note('12345678'), name: '其他提醒' }), false);
+  for (const id of ['aabbcc11', 'aabbcc11', '22aabbcc']) assert.equal(delivery.add(key, note(id)), true);
+  assert.equal(delivery.pending(key, 'valid', true), false);
+  assert.equal(delivery.pending(key, '', false), false);
+  assert.equal(delivery.pending('group:1', 'valid', false), false);
+  assert.equal(delivery.pending(key, 'valid', false), true);
+  owner = 'private:54321';
+  assert.equal(delivery.pending(key, 'valid', false), false);
+  owner = key;
+  const st = { pendingWakeReasons: [{ reason: 'scheduled' }, { reason: 'private' }] };
+  assert.deepEqual(delivery.collect(key, st, 0).ids, ['aabbcc11', '22aabbcc']);
+  assert.deepEqual(st.pendingWakeReasons, [{ reason: 'private' }]);
+  assert.equal(delivery.collect(key, st, 0), null);
+  assert.deepEqual(delivery.peek(key), []);
+  delivery.add(key, note('aabbccdd'));
+  assert.equal(delivery.take(key).length, 1);
+  assert.equal(delivery.collect(key, st, 0), null);
+  assert.equal(archiveWaitPatch('scheduledNotes.add(target, note);').state, 'unsupported');
+});
 
 function bridgeDir() {
   const dir = fs.mkdtempSync(path.join(tmp, 'bridge-'));
@@ -185,6 +218,50 @@ test('桥接补丁：打上、重复打不变、还原后和原文件一字不�
   assert.equal(fs.readFileSync(path.join(dir, 'plugins', 'qq-agent-presets', 'qq-tool-restrict.mjs'), 'utf8'), restrict);
   assert.ok(fs.existsSync(path.join(dir, 'src', 'bridge.js.bak-bili-eyes')));
   assert.throws(() => applyPatches(path.join(tmp, 'empty')), /不像 dsh-qq 桥接/);
+});
+
+test('等待补丁可重复安装、完整还原，等待流程变化或替换点落在其他接口时不写入', () => {
+  const fixture = [
+    '  const scheduledNotes = createScheduledNoteStore();',
+    '  const schedulerOwnerKey = () => "private:12345";',
+    '      scheduledNotes.add(target, note);',
+    '    const notes = scheduledNotes.peek(key);',
+    '      scheduledNotes.take(key);',
+    '    const server = http.createServer(async (req, res) => {',
+    "        if (url.pathname === '/api/socialV2/wait') {",
+    '          const baseline = 0;',
+    '          let aborted = false;',
+    '          if (replyWait) {',
+    '          } else while (Date.now() - start < timeoutMs && !aborted) {',
+    '              while (Date.now() - lastNewAt < quietMs && !aborted) break;',
+    '          }',
+    "          if (socialV2.conversations.get(canonicalV2Key(key)) !== st || !agentTokenOk(key, req.headers['x-agent-token']) || !v2ToolEnabled('waitMessages')) return;",
+    '          finishWait();',
+    '          sendJson({',
+    '            ok: true,',
+    '            key,',
+    "            purpose: replyWait ? 'reply' : 'messages',",
+    '            timeout: replyWait ? !quiet : !arrived || false,',
+    '          });',
+    '        }',
+    "        if (url.pathname === '/api/socialV2/check-send') return;",
+    '    });',
+  ];
+  for (const eol of ['\n', '\r\n']) {
+    const raw = fixture.join(eol);
+    const patched = archiveWaitPatch(raw);
+    assert.equal(patched.state, 'original');
+    assert.match(patched.source, /biliDelivery.collect/);
+    assert.equal(archiveWaitPatch(patched.source).source, patched.source);
+    assert.equal(archiveWaitPatch(patched.source, true).source, raw);
+    if (eol === '\r\n') assert.doesNotMatch(patched.source, /[^\r]\n/);
+    const wrongScope = raw.replace('          let aborted = false;', '') + eol + '          let aborted = false;';
+    for (const changed of [wrongScope, raw.replace('/check-send', '/new-route'), raw.replace('!agentTokenOk', '!newCheck'),
+      raw + eol + '      scheduledNotes.take(key);', patched.source.replace('biliDelivery.collect', 'edited.collect')]) {
+      assert.equal(archiveWaitPatch(changed).source, changed);
+      assert.equal(archiveWaitPatch(changed, true).source, changed);
+    }
+  }
 });
 
 test('桥接补丁：桥接版本变了（找不到要改的行）就跳过并报出来，不硬改', () => {

@@ -1,4 +1,4 @@
-// dsh-qq 桥接（h-D-ACE/dsh-qq）的三个补丁：设置页「一键适配」和作者自用的安装脚本都调这里，只有这一份。
+// dsh-qq 桥接（h-D-ACE/dsh-qq）的补丁：设置页「一键适配」和作者自用的安装脚本都调这里，只有这一份。
 //   1. 工具白名单：把本插件的工具按全名加进 qq-tool-restrict.mjs 的 SAFE_EXACT（不按前缀放行）
 //   2. 分享卡片：桥接默认把 QQ 卡片显示成「[卡片消息]」，改成「[卡片·来源] 标题 链接」，模型才看得到链接
 //   3. 报错：模型偶发的坏 JSON（MALFORMED_RESPONSE）只记日志，不往 QQ 群里发「AI 处理出错」
@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { ALL_TOOLS, COMMENT_NAMES } from '../tool-list.js';
+import { archiveWaitPatch } from './archive-wait.js';
 
 export function bridgeFiles(dir) {
   return {
@@ -79,6 +80,7 @@ export function patchStatus(dir, tools = ALL_TOOLS) {
     whitelist: whitelist(r, tools),
     card: state(b, (s) => CARD_RE.test(s), CARD_ORIGINAL),
     errors: state(b, (s) => s.includes(ERR_PATCHED), ERR_ORIGINAL),
+    archiveWait: archiveWaitPatch(b).state,
     // 桥接每次启动都重写 state/bridge.lock：比 bridge.js 旧，说明卡片、报错补丁打上之后还没重启过桥接
     staleBridge: (() => { try { return fs.statSync(path.join(dir, 'state', 'bridge.lock')).mtimeMs < fs.statSync(f.bridge).mtimeMs; } catch { return false; } })(),
   };
@@ -189,6 +191,14 @@ export function applyPatches(dir, { revert = false, tools = ALL_TOOLS } = {}) {
       else if (src.includes(ERR_ORIGINAL)) { src = src.replace(ERR_ORIGINAL, ERR_PATCHED); changed = true; out.push({ item: 'errors', result: 'done', text: '报错：已打补丁' }); }
       else out.push({ item: 'errors', result: 'fail', text: '报错：没找到要改的那一行，桥接版本变了，跳过' });
     }
+    const wait = archiveWaitPatch(src, revert);
+    if (wait.source !== src) {
+      src = wait.source;
+      changed = true;
+      out.push({ item: 'archiveWait', result: 'done', text: revert ? '下载通知：已还原' : '下载通知：已接入私聊等待' });
+    } else if (wait.state === 'unknown') {
+      out.push({ item: 'archiveWait', result: 'fail', text: '下载通知补丁有变动，已跳过' });
+    }
     if (changed) write(f.bridge, src);
   }
   return out;
@@ -214,8 +224,10 @@ export function patchCheck(dir, configuredDir, st = patchStatus(dir)) {
   else if (st.card === 'unknown') severe.push('桥接版本变了，分享卡片补丁认不出');
   if (st.errors === 'original') minor.push('偶发报错补丁没打：模型偶尔出错时群里会收到「AI 处理出错」');
   else if (st.errors === 'unknown') minor.push('桥接版本变了，偶发报错补丁认不出');
+  if (st.archiveWait === 'original') minor.push('可适配下载通知，让正在等待消息的主人私聊及时处理结果');
+  if (st.archiveWait === 'unknown') minor.push('下载通知补丁有变动，未自动修改，请核对桥接版本');
   const onlyRestart = !severe.length && !minor.length && st.staleBridge;
-  if (onlyRestart) severe.push('补丁打上了，但桥接还是改之前启动的，卡片还是「[卡片消息]」');
+  if (onlyRestart) severe.push('补丁打上了，但桥接还是改之前启动的，请重启桥接');
   const problems = [...severe, ...minor];
   if (!problems.length) return { id: `dshqq:${dir}`, ok: true, label: `${where}：补丁都打上了` };
   const configured = configuredDir && sameDir(configuredDir, dir);

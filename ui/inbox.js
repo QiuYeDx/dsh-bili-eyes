@@ -102,7 +102,7 @@ function InboxPage({ toast, active, sub, setSub }) {
   return h(SubPages, { items: [['messages', '消息', InboxMessages], ['settings', '设置', InboxSettings]], sub, setSub, active, props: { toast } });
 }
 
-// dsh-qq 桥接：检查连不连得上、三个补丁打没打（工具白名单、分享卡片、偶发报错）；一键适配 / 还原
+// dsh-qq 桥接：检查连接与适配状态，一键适配 / 还原
 const PATCH_TEXT = { patched: '已打', original: '没打', unknown: '桥接版本变了，认不出' };
 function DshQq({ toast }) {
   const [st, setSt] = useState(null);
@@ -112,12 +112,13 @@ function DshQq({ toast }) {
   const patch = (revert) => { setBusy(true); api.post('dshqqPatch', { revert }).then((r) => { toast(`${r.steps.map((x) => x.text).join('；')}。改完要在桥接控制中心重启桥接`, r.steps.some((x) => x.result === 'fail')); check(); }, (e) => toast(e.message, true)).finally(() => setBusy(false)); };
   if (!st) return null;
   const p = st.patches;
-  const all = p?.ok && !p.whitelist.missing.length && !p.whitelist.obsolete?.length && p.card === 'patched' && p.errors === 'patched';
+  const all = p?.ok && !p.whitelist.missing.length && !p.whitelist.obsolete?.length && p.card === 'patched' && p.errors === 'patched' && p.archiveWait !== 'original';
   return h('div', { style: { width: '100%', display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 } },
     h('div', { className: st.check.ok ? 'be-ok' : 'be-no' }, st.check.ok ? `✓ dsh-qq 桥接连得上（主人 QQ ${st.check.ownerQQ}，${st.check.sessions} 个会话）` : `✗ ${st.check.problems.join('；')}`),
     p?.ok
       ? h('div', { className: 'be-faint' }, `补丁：工具白名单${p.whitelist.obsolete?.length ? '需更新工具名' : p.whitelist.missing.length ? `缺 ${p.whitelist.missing.length} 个` : '已加'} · 分享卡片${PATCH_TEXT[p.card]} · 偶发报错不发群里${PATCH_TEXT[p.errors]}`)
       : h('div', { className: 'be-no' }, p?.error ?? ''),
+    p?.ok && h('div', { className: 'be-faint' }, '等待期间的下载通知：' + (PATCH_TEXT[p.archiveWait] ?? '此桥接版本未适配')),
     p?.ok && h('div', { className: 'be-row' },
       !all && h(Btn, { kind: 'primary', disabled: busy, onClick: () => patch(false) }, '一键适配'),
       h(ConfirmBtn, { label: '还原补丁', confirmLabel: '确认还原？', disabled: busy, onConfirm: () => patch(true) }),

@@ -8,6 +8,7 @@ import { Overview } from './overview.js';
 import { SettingsPage } from './settings.js';
 import { SurfPage } from './surf.js';
 import { TaskCenter } from './tasks.js';
+import { Downloads } from './archive.js';
 import { WatchPage } from './watch.js';
 
 import CSS from './style.css';
@@ -28,7 +29,7 @@ class PageBoundary extends React.Component {
     return h('div', { className: 'be-card' }, h('p', { className: 'be-desc' }, `这一页出错了：${this.state.error.message}`), h('div', null, h(Btn, { onClick: () => this.setState({ error: null }) }, '重试')));
   }
 }
-const TABS = [['overview', '概览', Overview], ['tasks', '任务中心', TaskCenter], ['billing', '用量与费用', Billing], ['watch', '看视频', WatchPage], ['surf', '冲浪', SurfPage], ['inbox', '收件箱', InboxPage], ['act', '互动', InteractPage], ['settings', '设置', SettingsPage]];
+const TABS = [['overview', '概览', Overview], ['tasks', '任务中心', TaskCenter], ['downloads', '下载记录', Downloads], ['billing', '用量与费用', Billing], ['watch', '看视频', WatchPage], ['surf', '冲浪', SurfPage], ['inbox', '收件箱', InboxPage], ['act', '互动', InteractPage], ['settings', '设置', SettingsPage]];
 const stored = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
 function BiliEyes() {
   const [tab, setTab] = useState(() => { const t = stored('dsh-bili-eyes:tab', 'overview'); return TABS.some((x) => x[0] === t) ? t : 'overview'; });

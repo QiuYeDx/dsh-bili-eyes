@@ -166,7 +166,11 @@ const pick = (q, k) => String(q.get(k) ?? '').trim();
 
 async function getView(view, ctx, q = new URLSearchParams()) {
   const cfg = loadConfig();
-  if (view === 'tasks') return { ...taskCenter(cfg), archive: ctx.legacy ? null : archive.snapshot() };
+  if (view === 'tasks') return { ...taskCenter(cfg), archive: ctx.legacy ? null : archive.snapshot({ limit: 6 }) };
+  if (view === 'archive') {
+    if (ctx.legacy) throw new Error('查看下载记录需要支持主人认证的 DSH 设置接口，请升级 DSH');
+    return archive.snapshot({ query: pick(q, 'query').slice(0, 150), filter: pick(q, 'filter'), offset: Number(q.get('offset')), limit: 20 });
+  }
   if (view === 'billing') return { report: usageReport(cfg, new Date(), true) };
   if (view === 'videoQueue') return { items: videoQueue(), capacity: cfg.videoQueueMax };
   if (view === 'overview') {
@@ -570,14 +574,20 @@ export function makeApiHandler(ctx = { registered: () => true }) {
   return async function handler(req, res) {
     if (!sameOrigin(req)) return json(res, 403, { ok: false, error: '只接受本机 DSH 页面的请求' });
     const url = new URL(req.url, 'http://local');
+    const success = (payload) => {
+      // 保存其他设置也会返回完整配置。未认证的旧接口不能借此读到视频存放位置。
+      if (ctx.legacy && payload?.config && Object.hasOwn(payload.config, 'archiveDir'))
+        payload = { ...payload, config: { ...payload.config, archiveDir: '' } };
+      return json(res, 200, { ok: true, ...payload });
+    };
     try {
       if (req.method === 'GET' && url.searchParams.get('view') === 'img') return sendImage(res, url.searchParams);
-      if (req.method === 'GET') return json(res, 200, { ok: true, ...await getView(url.searchParams.get('view') || 'overview', ctx, url.searchParams) });
+      if (req.method === 'GET') return success(await getView(url.searchParams.get('view') || 'overview', ctx, url.searchParams));
       if (req.method === 'POST') {
         const big = url.searchParams.get('upload') === 'sticker';
         const body = await readBody(req, big ? BIG_BODY : 16384);
         if ((body.action === 'stickerAdd') !== big) throw new Error('上传表情包要走 ?upload=sticker，别的操作不能');
-        return json(res, 200, { ok: true, ...await postAction(body, ctx) });
+        return success(await postAction(body, ctx));
       }
       return json(res, 405, { ok: false, error: '只支持 GET / POST' });
     } catch (e) {

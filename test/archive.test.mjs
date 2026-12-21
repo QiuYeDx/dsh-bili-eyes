@@ -290,6 +290,29 @@ test('群聊读取期间关闭权限或解析期间会话换绑，拒绝提交',
   assert.equal(q.snapshot().items.length, 0);
 });
 
+test('下载已受理后会话换绑、切换桥接或关闭群聊，等待结果不再暴露给原会话', async () => {
+  for (const change of ['owner', 'bridge', 'group']) {
+    const live = { ...cfg, archiveGroup: true, archiveNotify: false };
+    let bound = true;
+    const history = { owner, groupId: change === 'group' ? '81' : '', stillCurrent: () => bound,
+      messages: [{ ...share, isOwner: true }, request('下载一下', { isOwner: true })] };
+    const q = createArchive({ file: path.join(tmp, 'changed-' + change + '.json'), config: () => ({ ...live }),
+      gate: () => ({ archiveMessages: async () => history }), client: () => client, transfer: async (j) => {
+        if (change === 'owner') bound = false;
+        if (change === 'bridge') live.qqBridgeDir = path.join(tmp, 'new-bridge');
+        if (change === 'group') live.archiveGroup = false;
+        const file = path.join(tmp, j.id + '.mp4');
+        fs.writeFileSync(file, 'done');
+        return { file, height: 720, bytes: 4 };
+      } });
+    const result = await q.qq({ action: 'save' }, 'session');
+    await q.idle();
+    assert.equal(q.snapshot().items[0].state, 'done');
+    assert.doesNotMatch(result, /秋夜|\.mp4|720|done/);
+    assert.match(result, /已改变|已关闭/);
+  }
+});
+
 test('聊天工具取消时，尚在读取消息或解析视频的请求不能再进入后台', async () => {
   const history = { owner, messages: [share, request('我想在电脑上留一份')] };
   for (const phase of ['before', 'history', 'resolve']) {
@@ -369,6 +392,27 @@ test('私聊内快速完成或失败，工具直接给最终事实，不另发�
   }
 });
 
+test('约五秒的私聊下载直接返回保存结果，不再只报告进度或重复唤醒', async () => {
+  let notices = 0;
+  const q = createArchive({ file: path.join(tmp, 'five-seconds.json'), config: () => cfg,
+    gate: () => ({ archiveMessages: async () => ({ owner, messages: [share, request('帮我下载一下')] }),
+      archiveNotice: async () => { notices++; } }), client: () => client,
+    transfer: async (j, _, { update }) => {
+      update({ state: 'downloading', height: 1080 });
+      await new Promise((resolve) => setTimeout(resolve, 4800));
+      const file = path.join(tmp, j.id + '.mp4');
+      fs.writeFileSync(file, 'test');
+      return { file, bytes: 4, height: 1080 };
+    } });
+  const result = JSON.parse(await q.qq({ action: 'save' }, 'pm'));
+  await q.idle();
+  assert.equal(result.state, 'done');
+  assert.equal(result.final, true);
+  assert.equal(notices, 0);
+  const [saved] = q.snapshot().items;
+  assert.ok(saved.finishedAt >= saved.at + 4700);
+});
+
 test('超过等待窗口返回实测进度，不等到下载结束，后台完成后仅通知一次', async () => {
   let finish;
   const release = new Promise((r) => { finish = r; });
@@ -385,6 +429,7 @@ test('超过等待窗口返回实测进度，不等到下载结束，后台完�
     } });
   const result = JSON.parse(await q.qq({ action: 'save' }, 'pm'));
   assert.equal(result.final, false);
+  assert.equal(result.privateNoticeEnabled, true);
   assert.equal(result.state, 'downloading');
   assert.ok(Number.isFinite(Date.parse(result.observedAt)));
   assert.equal(result.bytes, 3);
@@ -630,6 +675,191 @@ test('活动任务取消会中止传输，排队任务可取消且不会启动',
   await q.idle();
   assert.ok(q.snapshot().items.every((j) => j.state === 'cancelled'));
   assert.equal(runs, 1);
+});
+
+test('下载历史可翻到第 50 条以外、筛选状态和搜索；不返回 QQ 身份', () => {
+  const file = path.join(tmp, 'pages.json');
+  const jobs = Array.from({ length: 64 }, (_, i) => ({ ...video, id: i.toString(16).padStart(8, '0'),
+    owner, groupRef: 'private-ref', title: '分镜 ' + i, state: i === 62 ? 'cancelled' : 'done', at: now - i }));
+  fs.writeFileSync(file, JSON.stringify({ jobs, used: {} }));
+  const q = createArchive({ file, config: () => cfg });
+  const page = q.snapshot({ limit: 20, offset: 60 });
+  assert.equal(page.total, 64);
+  assert.equal(page.items.length, 4);
+  assert.equal(page.items[0].source, 'QQ 群聊');
+  assert.equal(q.snapshot({ filter: 'other' }).total, 1);
+  assert.equal(q.snapshot({ filter: 'done', query: bvid.toLowerCase() }).total, 63);
+  assert.equal(q.snapshot({ query: '分镜 61' }).items[0].id, jobs[61].id);
+  assert.equal(q.snapshot({ query: '#' + jobs[63].id }).total, 1);
+  assert.ok(!page.items.some((j) => 'owner' in j || 'groupRef' in j));
+});
+
+test('删除记录只按完整任务号，清空跨页且保留成品、请求防重，旧确认不生效', async () => {
+  const file = path.join(tmp, 'cleanup-index.json');
+  const saved = path.join(tmp, 'retained.mp4');
+  fs.writeFileSync(saved, 'video');
+  const jobs = Array.from({ length: 61 }, (_, i) => ({
+    ...video, id: 'abcd1234-' + i, owner, title: '视频 ' + i, at: now - i,
+    state: ['done', 'cancelled', 'failed', 'interrupted'][i % 4], file: i % 4 ? undefined : saved,
+  }));
+  const used = { previous: now };
+  fs.writeFileSync(file, JSON.stringify({ jobs, used }));
+  const opts = { file, config: () => ({ ...cfg, archiveOn: false }) };
+  const q = createArchive(opts);
+  const page = q.snapshot({ offset: 60, limit: 20 });
+  const clear = (revision) => q.local({ operation: 'clearHistory', revision });
+  const remove = (id) => q.local({ operation: 'removeHistory', id });
+  await assert.rejects(remove('abcd1234'), /找不到/);
+  await assert.rejects(remove(), /找不到/);
+  await assert.rejects(clear(), /重新确认/);
+  assert.match(await remove(jobs[60].id), /1 条/);
+  assert.equal(q.snapshot({ offset: 60, limit: 20 }).offset, 40);
+  assert.equal(fs.readFileSync(saved, 'utf8'), 'video');
+  await assert.rejects(clear(page.historyRevision), /重新确认/);
+  const filtered = q.snapshot({ filter: 'done', query: '视频 0' });
+  assert.equal(filtered.total, 1);
+  assert.equal(filtered.historyCount, 60);
+  assert.equal(createArchive(opts).snapshot().total, 60);
+  assert.match(await clear(filtered.historyRevision), /60 条/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { jobs: [], used });
+  assert.equal(createArchive(opts).snapshot().total, 0);
+  assert.equal(fs.readFileSync(saved, 'utf8'), 'video');
+  assert.equal(fs.existsSync(file + '.lock'), false);
+});
+
+test('清空崩溃后的历史不碰文件，下次同目录接单仍能回收中断任务的临时轨道', async () => {
+  const file = path.join(tmp, 'crashed.json');
+  const id = '12345678-1111-4111-8111-111111111111';
+  const root = checkArchive(cfg);
+  const work = path.join(root, '.bili-save-' + id);
+  fs.mkdirSync(work, { recursive: true });
+  fs.writeFileSync(path.join(work, 'out.v'), 'incomplete');
+  const job = { id, root, title: '不应留下的标题', state: 'merging' };
+  fs.writeFileSync(file, JSON.stringify({ jobs: [job], used: {} }));
+  const q = createArchive({ file, config: () => ({ ...cfg, archiveOn: false }) });
+  await q.local({ operation: 'clearHistory', revision: q.snapshot().historyRevision });
+  assert.ok(fs.existsSync(work));
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /不应留下的标题/);
+  const next = createArchive({ file, config: () => cfg, client: () => client, transfer: async () => { throw Error('fixture'); } });
+  await next.local({ operation: 'save', url });
+  await next.idle();
+  assert.equal(fs.existsSync(work), false);
+  assert.ok(!fs.readFileSync(file, 'utf8').includes(id));
+});
+
+test('清空历史不取消进行中或排队的任务，其他实例不能改，下载结束使旧确认失效', async () => {
+  const file = path.join(tmp, 'cleanup-active.json');
+  fs.writeFileSync(file, JSON.stringify({ jobs: [{ id: 'old', state: 'cancelled' }], used: {} }));
+  let finish;
+  const hold = new Promise((resolve) => { finish = resolve; });
+  const opts = { file, config: () => cfg,
+    client: () => ({ ...client, view: async ({ bvid }) => ({ ...video, bvid }) }),
+    transfer: async (j) => {
+      await hold;
+      const dest = path.join(tmp, j.id + '.mp4');
+      fs.writeFileSync(dest, 'test');
+      return { file: dest, bytes: 4, height: 1080 };
+    } };
+  const q = createArchive(opts);
+  await q.local({ operation: 'save', url });
+  await q.local({ operation: 'save', url: 'BV1SPaQ65Esg' });
+  const page = q.snapshot();
+  assert.equal(page.historyCount, 1);
+  const other = createArchive(opts);
+  await assert.rejects(other.local({ operation: 'removeHistory', id: 'old' }), /另一实例/);
+  for (const j of page.items.filter((x) => x.active))
+    await assert.rejects(q.local({ operation: 'removeHistory', id: j.id }), /进行中/);
+  await q.local({ operation: 'clearHistory', revision: page.historyRevision });
+  const live = q.snapshot();
+  assert.deepEqual(live.items.map((j) => j.state), ['waiting', 'starting']);
+  finish();
+  await q.idle();
+  await assert.rejects(q.local({ operation: 'clearHistory', revision: live.historyRevision }), /重新确认/);
+  assert.deepEqual(other.snapshot().items.map((j) => j.state), ['done', 'done']);
+});
+
+test('打开保存目录只取设置或记录，不接受客户端路径，拒绝移走或重定向的日期目录', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'open-'));
+  const root = fs.realpathSync(dir);
+  const day = path.join(root, '2026-12-21');
+  fs.mkdirSync(day);
+  const file = path.join(tmp, 'locations.json');
+  const j = { ...video, id: '1234abcd', state: 'done', root, file: path.join(day, '秋夜.mp4') };
+  fs.writeFileSync(file, JSON.stringify({ jobs: [j, { ...j, id: 'bad', file: path.join(tmp, 'fake.mp4') }], used: {} }));
+  const seen = [];
+  const q = createArchive({ file, config: () => ({ ...cfg, archiveDir: root, archiveOn: false }), openDir: (p) => seen.push(p) });
+  const open = (id) => q.local({ operation: 'openFolder', id });
+  await assert.rejects(q.local({ operation: 'openFolder', path: tmp }), /只接受任务号/);
+  await open();
+  await open(j.id);
+  await assert.rejects(open('bad'), /已改变/);
+  await assert.rejects(open('missing'), /找不到/);
+  fs.rmdirSync(day);
+  await assert.rejects(open(j.id), /不存在/);
+  const other = fs.mkdtempSync(path.join(tmp, 'outside-'));
+  fs.symlinkSync(other, day, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(open(j.id), /不存在/);
+  assert.deepEqual(seen, [root, day]);
+});
+
+test('宿主服务按任意顺序就绪时，主人历史接口均不被旧路由遮挡', async () => {
+  const { apply } = await import('../src/index.js');
+  const saved = process.env.DSH_TOOLS_PATH;
+  const stub = path.join(tmp, 'define.mjs');
+  fs.writeFileSync(stub, 'export const defineTool = spec => spec;');
+  process.env.DSH_TOOLS_PATH = stub;
+  try {
+    for (const order of ['legacy', 'owner', 'concurrent']) {
+      const hooks = {};
+      let legacy = 0, route;
+      const stop = await apply({ tools: { register: () => () => {} }, inject: ([k], fn) => { hooks[k] = fn; } });
+      const raw = () => hooks.webServer({ webServer: { register() { legacy++; return () => { legacy--; }; } } });
+      const auth = () => hooks.connection({ connection: { fetch: { register(r) { route = r; return () => { route = null; }; } } } });
+      try {
+        let off, dispose;
+        if (order === 'legacy') { off = await raw(); assert.equal(legacy, 1); dispose = await auth(); }
+        if (order === 'owner') { dispose = await auth(); off = await raw(); }
+        if (order === 'concurrent') [off, dispose] = await Promise.all([raw(), auth()]);
+        assert.equal(legacy, 0);
+        const response = await route.fetch(new Request('http://localhost/api/bili-eyes?view=archive'));
+        assert.equal(response.status, 200);
+        assert.ok(Array.isArray((await response.json()).items));
+        off?.();
+        assert.equal(legacy, 0);
+        dispose();
+        assert.equal(route, null);
+      } finally { stop(); }
+    }
+  } finally {
+    if (saved == null) delete process.env.DSH_TOOLS_PATH;
+    else process.env.DSH_TOOLS_PATH = saved;
+  }
+});
+
+test('旧宿主配置读取和保存其他设置时不返回下载目录，主人接口保持原值', async () => {
+  const base = 'http://localhost/api/bili-eyes';
+  const legacy = makeApiFetch({ legacy: true });
+  const read = async (api) => (await (await api(new Request(base + '?view=config'))).json()).config;
+  saveConfig({ archiveDir: cfg.archiveDir });
+  try {
+    assert.ok(!(await read(legacy)).archiveDir);
+    const saved = await legacy(new Request(base, { method: 'POST', body: JSON.stringify({ action: 'saveConfig', config: { writeGapSeconds: 61 } }) }));
+    assert.equal(saved.status, 200);
+    assert.ok(!(await saved.json()).config.archiveDir);
+    assert.equal(path.resolve((await read(makeApiFetch())).archiveDir), path.resolve(cfg.archiveDir));
+  } finally { saveConfig({ archiveDir: '', writeGapSeconds: DEFAULTS.writeGapSeconds }); }
+});
+
+test('旧宿主不暴露下载历史，也不能打开文件夹', async () => {
+  const api = makeApiFetch({ legacy: true });
+  const base = 'http://localhost/api/bili-eyes';
+  assert.equal((await api(new Request(base + '?view=archive'))).status, 400);
+  const result = await api(new Request(base, { method: 'POST', body: JSON.stringify({ action: 'archive', operation: 'openFolder' }) }));
+  assert.match((await result.json()).error, /主人认证/);
+  for (const operation of ['removeHistory', 'clearHistory']) {
+    const res = await api(new Request(base, { method: 'POST', body: JSON.stringify({ action: 'archive', operation }) }));
+    assert.match((await res.json()).error, /主人认证/);
+  }
 });
 
 test('设置页 Fetch 接口支持读取任务和禁用时拒绝提交', async () => {
