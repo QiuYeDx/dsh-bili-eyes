@@ -28,7 +28,7 @@ export function av2bv(aid) {
   return out.join('');
 }
 
-const shortCache = new Map();   // 短链 → BV 号（'' = 跟不出来）
+const shortCache = new Map();   // 仅记住成功解析的短链，网络恢复后可以重试。
 /** 一段文字或一个链接 → BV 号；认不出返回 ''。短链要联网，结果记下来。 */
 export async function bvidOf(input, { resolve = resolveShort } = {}) {
   let t;
@@ -37,6 +37,7 @@ export async function bvidOf(input, { resolve = resolveShort } = {}) {
     if (!shortCache.has(t.url)) {
       let bv = '';
       try { const r = await resolve(t.url, { userAgent: 'Mozilla/5.0' }); bv = r.bvid ?? (r.aid ? av2bv(r.aid) : ''); } catch { /* 跟不出来 */ }
+      if (!bv) return '';
       shortCache.set(t.url, bv);
       if (shortCache.size > 300) shortCache.delete(shortCache.keys().next().value);
     }

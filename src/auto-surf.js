@@ -240,7 +240,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
     const likes = parts.likes ? dec.likes : [];
     const favs = parts.favs ? dec.favs : [];
     const post = parts.post && !postedToday(d.readAudit?.() ?? [], now) ? dec.post : null;
-    const client = (comments.length || likes.length || favs.length || post || (rec2 && (ways.includes('comment') || ways.includes('dm')))) ? await d.writeClient(cfg) : null;
+    const client = (comments.length || likes.length || favs.length || post || (rec2 && (ways.includes('comment') || ways.includes('dm')))) ? await d.writeClient(cfg, signal) : null;
     const name = client && cfg.ownerMid ? await d.ownerName(client, cfg).catch(() => '') : '';
     const byVideo = new Map();
     for (const c of comments) byVideo.set(c.i, { text: c.text, mention: false });

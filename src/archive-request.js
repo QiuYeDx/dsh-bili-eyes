@@ -113,6 +113,21 @@ export function ownerRequest(history, action, now = Date.now(), args = {}) {
   return { key, ...selectSource(sources, selection, requestedPage, includesPeer), exact };
 }
 
+// 网络解析可能跨过主人改口、撤回分享。入队前只核对原来的消息，不用后来出现的分享替换。
+export async function recheckRequest(history, args, input) {
+  if (!history.refresh) return;
+  const fresh = await history.refresh();
+  const latest = h => h.messages.findLast(m => !h.groupId || m.isOwner);
+  if (!fresh || fresh.owner !== history.owner || fresh.groupId !== history.groupId ||
+      JSON.stringify(latest(fresh)) !== JSON.stringify(latest(history)))
+    throw new InputError('主人消息或会话已变化，未新增下载。请查看最新请求。');
+  const prior = new Set(history.messages.map(m => m.id));
+  const messages = fresh.messages.filter(m => prior.has(m.id));
+  const checked = ownerRequest({ ...fresh, messages }, 'save', Date.now(), args);
+  if (checked.key !== input.key || checked.sources[0] !== input.sources[0])
+    throw new InputError('原请求或视频分享已变化，请重新确认。');
+}
+
 export async function archiveTarget({ sources, requestedPage, exact }, client, follow = resolveShort) {
   if (!sources.length || sources.length > 4) throw new InputError('请一次提供一条 B 站普通视频链接');
   const videos = [];

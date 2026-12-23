@@ -116,7 +116,7 @@ export async function pollGuard({ cfg = loadConfig(), getAsk = null, now = Date.
       try {
         signal.throwIfAborted();
         task.phase = '检查投稿';
-        const client = await (deps.writeClient ?? writeClient)(cfg);
+        const client = await (deps.writeClient ?? writeClient)(cfg, signal);
         const errors = [];
         try { await refreshVideos(client, cfg, st, now, force); }
         catch (e) { errors.push('投稿列表：' + e.message); }

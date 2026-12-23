@@ -14,6 +14,11 @@ const { toRecent, dshQqGate } = await import('../src/adapters/dsh-qq.js');
 const BV_A = 'BV17x411w7KC';   // = av170001
 const BV_B = 'BV1xx411c7mD';   // = av2
 const resolve = async (url) => (url.endsWith('/abcd') ? { kind: 'video', bvid: BV_A } : url.endsWith('/av2x') ? { kind: 'video', aid: 2 } : Promise.reject(new Error('dead')));
+test('一次网络失败不让相同短链在本次启动期间一直无法识别', async () => {
+  const input = 'https://b23.tv/Retry001';
+  assert.equal(await bvidOf(input, {resolve}), '');
+  assert.equal(await bvidOf(input, {resolve:async()=>({bvid:BV_A})}), BV_A);
+});
 const cfgWith = (o = {}) => ({ ...DEFAULTS, ...o });
 const preset = (id) => ASK_PRESETS.find((p) => p[0] === id)[2];
 const table = (id) => { const p = preset(id); return { askLookOwner: p.owner, askLookFriend: p.friend, askLookOther: p.other, askLookUnknown: p.unknown, askSurfOwner: p.owner, askSurfFriend: p.friend, askSurfOther: p.other, askSurfUnknown: p.unknown }; };

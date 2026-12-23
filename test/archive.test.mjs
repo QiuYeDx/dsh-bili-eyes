@@ -25,6 +25,49 @@ const ask = (...messages) => ownerRequest({ owner, messages }, 'save', now);
 const video = { title: '秋夜', bvid, cid: 33, page: 1, pages: 1, duration: 2 };
 const client = { ensureBuvid: async () => {}, view: async () => video };
 
+test('同秒逆序群历史按 QQ 序号定位，群历史可缺群号，全局查消息不可缺', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'seq-'));
+  fs.mkdirSync(path.join(dir, 'state'));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ownerQQ:owner}));
+  fs.writeFileSync(path.join(dir, 'state/sessions.json'), JSON.stringify({sessions:{'group:81':'g'}}));
+  const msg = (seq,text) => ({message_id:-seq, message_seq:seq, message_type:'group',time:Math.floor(Date.now()/1000),
+    user_id:owner, message:[{type:'text',data:{text}}]});
+  const rows = [msg(2,'存到电脑上'),msg(1,url)];
+  const g = dshQqGate({...cfg,qqBridgeDir:dir,archiveGroup:true}, {fetchImpl:async u =>
+    Response.json({status:'ok',data:u.endsWith('/get_login_info') ? {user_id:98765} :
+      u.endsWith('/get_msg') ? msg(1,url) : {messages:rows}})});
+  const history = await g.archiveMessages('g');
+  assert.deepEqual(history.messages.map(m=>m.id),['-1','-2']);
+  assert.deepEqual(ownerRequest(history,'save').sources,[url]);
+  rows.pop();
+  rows[0].message.unshift({type:'reply',data:{id:'-1'}});
+  const lookedUp = await g.archiveMessages('g');
+  assert.equal(lookedUp.messages.length,1);
+  assert.throws(() => ownerRequest(lookedUp,'save'),/同会话/);
+});
+
+test('解析期间主人改口或撤回分享，旧请求不入队', async () => {
+  for (const change of ['new','remove']) {
+    const dir = fs.mkdtempSync(path.join(tmp,'changed-'));
+    fs.mkdirSync(path.join(dir, 'state'));
+    fs.writeFileSync(path.join(dir,'config.json'), JSON.stringify({ownerQQ:owner}));
+    fs.writeFileSync(path.join(dir,'state/sessions.json'), JSON.stringify({sessions:{['private:'+owner]:'s'}}));
+    const rows = [url,'保存到本地'].map((text,i)=>({message_id:i+1,time:Math.floor(Date.now()/1000)-2+i,
+      user_id:owner,message_type:'private',message:[{type:'text',data:{text}}]}));
+    const q = createArchive({ file:path.join(dir,'index.json'), config:()=>({...cfg,qqBridgeDir:dir}),
+      gate:c=>dshQqGate(c,{fetchImpl:async()=>Response.json({status:'ok',data:{messages:rows}})}),
+      client:()=>client, resolve:async()=>{
+        if (change==='remove') rows.shift();
+        else rows.push({...rows[1],message_id:3,time:Math.floor(Date.now()/1000),message:[{type:'text',data:{text:'等一下'}}]});
+        return video;
+      },transfer:async()=>{throw Error('不应开始下载');} });
+    const response=await q.qq({action:'save'},'s');
+    await q.idle();
+    assert.equal(q.snapshot().total,0);
+    assert.match(response,/变化|重新|分享/);
+  }
+});
+
 test('模型指定动作和目标，插件不按主人说话的关键词重复判意图', () => {
   for (const text of ['把这个下载一些', '替我把前面那段塞电脑里，回家慢慢看', '留个本地副本', 'こっちをパソコンに残して', 'keep this one for me']) {
     assert.deepEqual(ask(share, request(text)).sources, [url]);

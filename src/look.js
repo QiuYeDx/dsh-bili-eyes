@@ -131,13 +131,20 @@ async function loginState(client, cred) {
 }
 
 /** 解析输入、拿到视频基本信息。 */
-export async function resolveVideo(input, client) {
-  let target = parseInput(input);
-  if (target.kind === 'short') target = await resolveShort(target.url, { userAgent: 'Mozilla/5.0' });
+export async function resolveVideo(input, client, follow = resolveShort) {
+  let target = parseInput(input, { strict: true });
+  if (target.kind === 'short') {
+    const next = await follow(target.url, { userAgent: 'Mozilla/5.0', strict: true });
+    if (target.page != null && next.page != null && target.page !== next.page)
+      throw new InputError('短链和跳转后的分 P 不一致，请提供完整链接');
+    target = { ...next, page: target.page ?? next.page };
+  }
   await client.ensureBuvid();
   const v = await client.view(target);
   const pages = v.pages ?? [];
-  const page = Math.min(Math.max(1, target.page ?? 1), Math.max(1, pages.length));
+  const page = target.page ?? 1;
+  if (!Number.isSafeInteger(page) || page < 1 || page > Math.max(1, pages.length))
+    throw new InputError('分 P 超出范围，请核对视频链接');
   const p = pages[page - 1] ?? { cid: v.cid, duration: v.duration, part: '' };
   return { v, page, cid: p.cid, duration: p.duration ?? v.duration, part: pages.length > 1 ? p.part : '', pageCount: pages.length, url: canonicalUrl({ bvid: v.bvid, page }) };
 }

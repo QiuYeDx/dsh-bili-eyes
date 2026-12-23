@@ -5,6 +5,12 @@ import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { ALL_TOOLS } from '../src/tool-list.js';
 import { toolSpecs } from '../src/index.js';
+import { sessionIdOf } from '../src/interact.js';
+
+test('宿主直接传 sessionId 或只在会话头提供 id 时能识别 QQ 来源', () => {
+  assert.equal(sessionIdOf({sessionId:'s'}), 's');
+  assert.equal(sessionIdOf({agent:{session:{header:{id:'h'},key:'fallback'}}}), 'h');
+});
 
 const hostPath = process.env.DSH_TOOLS_PATH;
 const host = hostPath && existsSync(hostPath) ? await import(pathToFileURL(hostPath).href) : null;

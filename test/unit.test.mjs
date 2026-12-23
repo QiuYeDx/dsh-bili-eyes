@@ -53,6 +53,16 @@ test('parseInput：拒绝本机路径和其他网站', () => {
   }
 });
 
+test('看视频保留短链分 P，跳转冲突或分 P 越界不改看其他部分', async () => {
+  const { resolveVideo } = await import('../src/look.js');
+  const bvid = 'BV1SPaQ65Esg';
+  const client = {ensureBuvid: async()=>{}, view: async()=>({bvid,pages:[{cid:1},{cid:2}]})};
+  const resolve = async () => ({kind:'video',bvid});
+  assert.equal((await resolveVideo('https://b23.tv/abcd?p=2',client,resolve)).cid,2);
+  await assert.rejects(resolveVideo('https://b23.tv/abcd?p=2',client,async()=>({bvid,page:1})),/分 P/);
+  await assert.rejects(resolveVideo('https://www.bilibili.com/video/'+bvid+'?p=3',client),/分 P/);
+});
+
 test('resolveShort：只跟随到 B站域名', async () => {
   const fake = (map) => async (url) => ({ headers: { get: (h) => (h === 'location' ? map[url] ?? null : null) } });
   assert.deepEqual(

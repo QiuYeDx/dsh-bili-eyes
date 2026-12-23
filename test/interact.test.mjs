@@ -33,6 +33,18 @@ const commentReq = (oid = '100') => ({ kind: 'comment', payload: { oid, type: 1,
 // 假门卫：按 action 返回
 const gate = (handlers) => ({ fetchImpl: async (_url, init) => { const b = JSON.parse(init.body); const h = handlers[b.action]; if (!h) return { ok: false, status: 404, json: async () => ({}) }; return { ok: true, json: async () => h(b) }; } });
 
+test('任务取消后不能继续确认、发送或删除尚未处理的草稿', async () => {
+  const cfg = cfgOf({commentMode:'approve'});
+  const client = fakeClient();
+  const opt = {cfg,client,...files()};
+  const d = await request(commentReq(),opt);
+  for (const decision of ['send','drop']) {
+    const r = await confirm(d.draft.id,decision,{...opt,via:'ui',signal:AbortSignal.abort()});
+    assert.equal(r.cancelled,true);
+    assert.equal(JSON.parse(fs.readFileSync(opt.draftsFile,'utf8')).list[0].status,'pending');
+  }
+});
+
 test('正文检查：链接、长数字、@ 别人都不行；mention 加上 @主人', () => {
   assert.throws(() => checkText('comment', '看这个 https://b23.tv/x'), ActError);
   assert.throws(() => checkText('comment', '我 QQ 12345678'), /5 位以上/);

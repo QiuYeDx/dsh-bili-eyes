@@ -6,7 +6,7 @@ import { DATA_DIR, loadConfig } from './config.js';
 import { makeClient } from './look.js';
 import { InputError } from './url.js';
 import { dshQqGate } from './adapters/dsh-qq.js';
-import { archiveTarget, ownerRequest, videoSources } from './archive-request.js';
+import { archiveTarget, ownerRequest, recheckRequest, videoSources } from './archive-request.js';
 import { checkArchive, saveMedia, cleanWork } from './archive-media.js';
 import { fileIdentity } from './video-info.js';
 
@@ -302,7 +302,7 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     return '已请求取消 #' + j.id.slice(0, 8);
   }
 
-  async function enqueue(input, owner = '', groupRef = '', stillCurrent, signal) {
+  async function enqueue(input, owner = '', groupRef = '', stillCurrent, signal, recheck) {
     load();
     const current = generation;
     const cfg = config();
@@ -314,6 +314,8 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
     let video;
     try { video = await resolve(input, client(cfg)); }
     catch (e) { throw new InputError(publicError(e)); }
+    if (recheck && !signal?.aborted && current === generation && (!stillCurrent || stillCurrent()))
+      await recheck();
     // 只在交给后台之前跟随本轮工具取消。成功入队后聊天结束不影响下载。
     if (signal?.aborted) throw new InputError('本轮调用已取消，没有新增下载任务');
     if (current !== generation) throw new InputError('插件已停止，请重新提交');
@@ -383,17 +385,20 @@ export function createArchive({ file = path.join(DATA_DIR, 'archive.json'), conf
       const cfg = config();
       if (!sessionId || cfg.gateMode !== 'dsh-qq' || !cfg.qqBridgeDir) throw new InputError('需要通过 dsh-qq 核实主人身份');
       if (signal?.aborted) throw new InputError('本轮调用已取消');
-      const history = await gate(cfg).archiveMessages(sessionId, args.ownerText);
+      const history = await gate(cfg).archiveMessages(sessionId, args.ownerText, { statusOnly: args.action === 'status' });
       if (signal?.aborted) throw new InputError('本轮调用已取消');
       if (current !== generation) throw new InputError('插件已停止，请重新提交');
       if (!history) throw new InputError(cfg.archiveGroup ? '无法核实当前 QQ 会话或主人身份' : '当前仅支持主人私聊，可在保存视频设置里开启主人群聊指令');
+      if (history.stillCurrent && !history.stillCurrent()) throw new InputError('QQ 会话已改变，请重新提交');
       const groupRef = history.groupId ? digest('group:' + history.groupId) : '';
       const live = config();
       if (live.gateMode !== 'dsh-qq' || live.qqBridgeDir !== cfg.qqBridgeDir) throw new InputError('QQ 会话已改变，请重新提交');
       if (groupRef && (!cfg.archiveGroup || !live.archiveGroup)) throw new InputError('群聊下载已关闭');
       const action = args.action;
       if (action === 'save') {
-        const result = await enqueue(ownerRequest(history, 'save', Date.now(), args), history.owner, groupRef, history.stillCurrent, signal);
+        const input = ownerRequest(history, 'save', Date.now(), args);
+        const result = await enqueue(input, history.owner, groupRef, history.stillCurrent, signal,
+          () => recheckRequest(history, args, input));
         // 入队后聊天可能还会等待数秒。已接单的任务继续执行，结果只能返回原授权会话。
         const latest = config();
         if (current !== generation || latest.gateMode !== 'dsh-qq' || latest.qqBridgeDir !== cfg.qqBridgeDir ||

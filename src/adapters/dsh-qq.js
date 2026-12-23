@@ -67,8 +67,8 @@ async function fetchJson(url, { method = 'GET', headers = {}, body, timeoutMs = 
 /** 桥接会话表里，这个 DSH 会话对应的 key（private:QQ / group:群号）；找不到返回 ''。 */
 export function bridgeKeyOf(dir, sessionId) {
   const st = readJson(path.join(dir, 'state', 'sessions.json'));
-  for (const [k, v] of Object.entries(st.sessions ?? {})) if (v === sessionId) return k;
-  return '';
+  const keys = Object.keys(st.sessions ?? {}).filter(k => st.sessions[k] === sessionId);
+  return sessionId && keys.length === 1 ? keys[0] : '';
 }
 
 const msgText = (m) => (m?.message ?? []).filter((x) => x.type === 'text').map((x) => x.data?.text ?? '').join('').trim();
@@ -133,24 +133,23 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
     const privateTarget = 'private:' + s.ownerQQ;
     const safeTask = (x) => x?.kind === 'ai' && x.enabled === false && !x.pendingConfirm &&
       x.targets?.length === 1 && x.targets[0] === privateTarget && Number.isSafeInteger(x.id);
-    if (t === ARCHIVE && (tasks.length > 1 || (task && (!safeTask(task) ||
-        String(task.instruction).split('\n' + t.marker)[0] !== t.base)))) return false;
+    if (!s.ownerQQ || settings().ownerQQ !== s.ownerQQ || tasks.length > 1 || (task && !safeTask(task))) return false;
+    if (t === ARCHIVE && task && String(task.instruction).split('\n' + t.marker)[0] !== t.base) return false;
     if (!task) {
-      if (!s.ownerQQ) throw new Error('不知道主人的 QQ');
       const r = await f(`${api}/tasks`, { method: 'POST', headers: H, body: { name: t.name, kind: 'ai', instruction: t.base, targets: [`private:${s.ownerQQ}`], schedule: { type: 'daily', times: ['03:33'] }, enabled: false } });
       task = r?.task ?? r;
-      if (t === ARCHIVE && !safeTask(task)) return false;
-      if (!task?.id) throw new Error(`建不了定时任务「${t.name}」`);
-      if (task.enabled) await f(`${api}/tasks/${task.id}`, { method: 'PATCH', body: { enabled: false }, headers: H });
+      if (!safeTask(task)) return false;
       log(`dsh-qq：建了停用的定时任务「${t.name}」，只用来叫醒她`);
     }
+    if (settings().ownerQQ !== s.ownerQQ) return false;
     const head = String(task.instruction || t.base).split(`\n${t.marker}`)[0].trimEnd();
     const instruction = cut(`${head}\n${t.marker}\n${text}`, 1000);
     const changed = await f(`${api}/tasks/${task.id}`, { method: 'PATCH', body: { instruction }, headers: H });
-    if (t === ARCHIVE && (!safeTask(changed.task) || changed.task.id !== task.id ||
-        changed.task.instruction !== instruction || settings().ownerQQ !== s.ownerQQ)) return false;
-    const run = await f(`${api}/tasks/${task.id}/run`, { method: 'POST', body: {}, headers: H, timeoutMs: 15_000 });
-    return run.ok === true && run.taskId === task.id && run.outcomes?.length === 1 &&
+    if (!safeTask(changed.task) || changed.task.id !== task.id ||
+        changed.task.instruction !== instruction || settings().ownerQQ !== s.ownerQQ) return false;
+    // 运行请求已提交后断线，桥接可能仍会处理。不要在同一轮再直发一份。
+    const run = await f(`${api}/tasks/${task.id}/run`, { method: 'POST', body: {}, headers: H, timeoutMs: 15_000 }).catch(() => null);
+    return run?.ok === true && run.taskId === task.id && run.outcomes?.length === 1 &&
       run.outcomes[0].target === privateTarget && run.outcomes[0].status === 'sent';
   };
 
@@ -161,20 +160,17 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
     return selfId;
   };
 
-  function archiveKey(sessionId) {
-    const sessions = readJson(path.join(dir, 'state', 'sessions.json')).sessions ?? {};
-    const keys = Object.keys(sessions).filter((k) => sessions[k] === sessionId);
-    return sessionId && keys.length === 1 ? keys[0] : '';
-  }
-
-  return {
+  const adapter = {
     // 仅限存视频工具。会话和发言人分别核对，不能把整个群标成 trusted。
-    async archiveMessages(sessionId, ownerText) {
+    async archiveMessages(sessionId, ownerText, { statusOnly = false } = {}) {
       const s = settings();
-      const key = archiveKey(sessionId);
+      const key = bridgeKeyOf(dir, sessionId);
       if (!key || !/^\d{5,12}$/.test(s.ownerQQ)) return null;
       const groupId = key.match(/^group:([1-9]\d{0,14})$/)?.[1] ?? '';
       if (groupId ? !cfg.archiveGroup : key !== 'private:' + s.ownerQQ) return null;
+      const stillCurrent = () => bridgeKeyOf(dir, sessionId) === key && settings().ownerQQ === s.ownerQQ;
+      // 下载完成通知可在主人没有新来信时触发。本人私聊查本地任务不依赖 QQ 历史接口。
+      if (statusOnly && !groupId) return { owner: s.ownerQQ, groupId, messages: [], stillCurrent };
       const history = groupId
         ? await oneBot(s, 'get_group_msg_history', { group_id: Number(groupId), count: 60 })
         : await oneBot(s, 'get_friend_msg_history', { user_id: Number(s.ownerQQ), count: 40 });
@@ -186,26 +182,28 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
         if (!sender || (m.user_id != null && sender !== String(m.user_id))) return null;
         const isOwner = sender === s.ownerQQ;
         if (groupId) {
-          if (String(m.group_id) !== groupId || (m.message_type && m.message_type !== 'group')) return null;
+          // 只有按群号查询的历史可以继承群号，全局 get_msg 必须自己提供。
+          if ((lookup || m.group_id != null) && String(m.group_id) !== groupId) return null;
+          if (m.message_type && m.message_type !== 'group') return null;
           if (!lookup && sender === bot) return null;
         } else if (!isOwner || m.group_id || ((lookup || m.message_type) && m.message_type !== 'private')) return null;
         const mentions = m.message.filter((x) => x.type === 'at').map((x) => String(x.data?.qq ?? ''));
-        return { id: String(m.message_id), at: Number(m.time) * 1000, text: msgText(m), isOwner,
+        return { id: String(m.message_id), at: Number(m.time) * 1000, seq: Number(m.message_seq) || 0, text: msgText(m), isOwner,
           mentions: mentions.length > 0, atSelf: !!bot && mentions.includes(bot),
           reply: String(m.message.find((x) => x.type === 'reply')?.data?.id ?? ''),
           cards: m.message.filter((x) => x.type === 'json').flatMap(cardLinks),
           hasCard: m.message.some((x) => x.type === 'json'),
           otherMedia: m.message.some((x) => ['video', 'image', 'forward', 'mface', 'file'].includes(x.type)) };
       };
-      const messages = rows.map((m) => map(m)).filter(Boolean).sort((a, b) => a.at - b.at);
+      const messages = rows.map((m) => map(m)).filter(Boolean).sort((a, b) => a.at - b.at || a.seq - b.seq);
       const last = messages[requestIndex(messages, groupId, ownerText)];
       const reply = last?.isOwner && last.reply;
       if (reply && /^-?\d+$/.test(reply) && !messages.some((m) => m.id === reply)) {
         const target = map(await oneBot(s, 'get_msg', { message_id: Number(reply) }).catch(() => null), true);
         if (target?.id === reply) messages.unshift(target);
       }
-      const stillCurrent = () => archiveKey(sessionId) === key && settings().ownerQQ === s.ownerQQ;
-      return stillCurrent() ? { owner: s.ownerQQ, groupId, messages, stillCurrent } : null;
+      const refresh = () => adapter.archiveMessages(sessionId, ownerText || last?.text);
+      return stillCurrent() ? { owner: s.ownerQQ, groupId, messages, stillCurrent, refresh } : null;
     },
     async archiveNotice(owner, id) {
       const s = settings();
@@ -224,18 +222,27 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
     },
     async ownerMessages({ sessionId, since }) {
       const s = settings();
-      if (!s.ownerQQ) return { messages: [] };
+      const key = bridgeKeyOf(dir, String(sessionId ?? ''));
+      const groupId = key.match(/^group:([1-9]\d*)$/)?.[1];
+      if (!s.ownerQQ || (!groupId && key !== 'private:' + s.ownerQQ)) return { messages: [] };
       const out = [];
-      const take = (list) => {
-        for (const m of list ?? []) {
+      const take = (list, group) => {
+        // 时间戳只到秒，judge 和 ownerAsked 对同秒消息会保留输入顺序。让后发的表态优先。
+        const recent = [...(list ?? [])].reverse().sort((a, b) =>
+          Number(b.time) - Number(a.time) || Number(b.message_seq) - Number(a.message_seq) || 0);
+        for (const m of recent) {
           if (String(m.sender?.user_id ?? m.user_id) !== s.ownerQQ) continue;
+          if (m.user_id != null && String(m.user_id) !== s.ownerQQ) continue;
+          if (group ? m.message_type === 'private' || (m.group_id != null && String(m.group_id) !== group)
+            : m.message_type === 'group' || m.group_id) continue;
+          if (!Array.isArray(m.message)) continue;
           const at = Number(m.time) * 1000;
-          if (at >= (Number(since) || 0)) out.push({ at, text: msgText(m) });
+          if (at >= (Number(since) || 0) && at <= Date.now() + 5000) out.push({ at, text: msgText(m) });
         }
       };
       take((await oneBot(s, 'get_friend_msg_history', { user_id: Number(s.ownerQQ), count: 20 }))?.messages);
-      const key = bridgeKeyOf(dir, String(sessionId ?? ''));
-      if (key.startsWith('group:')) take((await oneBot(s, 'get_group_msg_history', { group_id: Number(key.slice(6)), count: 30 }))?.messages);
+      if (groupId) take((await oneBot(s, 'get_group_msg_history', { group_id: Number(groupId), count: 30 }))?.messages, groupId);
+      if (bridgeKeyOf(dir, sessionId) !== key || settings().ownerQQ !== s.ownerQQ) return { messages: [] };
       return { messages: out.filter((m) => m.text) };
     },
     async recentMessages({ sessionId, since }) {
@@ -253,15 +260,16 @@ export function dshQqGate(cfg, { log = () => {}, fetchImpl = fetch } = {}) {
       const t = kind === 'recommend' ? RECOMMEND : kind === 'comments' ? COMMENTS : kind === 'drafts' ? DRAFTS : INBOX;
       const body = cut(String(text ?? ''), kind === 'recommend' ? 600 : 700);
       try {
-        await wake(s, t, body);
+        if (!await wake(s, t, body)) return { ok: false };
         log(kind === 'recommend' ? `dsh-qq：已叫醒她推荐给主人（${items?.[0]?.title ?? ''}）` : kind === 'comments' ? 'dsh-qq：已叫醒她跟主人说评论区的情况' : kind === 'drafts' ? `dsh-qq：已叫醒她问主人同不同意（${Array.isArray(items) ? items.length : '?'} 个草稿）` : `dsh-qq：已叫醒她处理收件箱（${Array.isArray(items) ? items.length : '?'} 条）`);
         return { ok: true };
       } catch (e) {
         log(`dsh-qq：叫醒失败（${e.message}），改为直接私聊主人`);
-        return { ok: await qqToOwner(s, `${t.fallback}\n${body}`) };
+        return { ok: settings().ownerQQ === s.ownerQQ && await qqToOwner(s, `${t.fallback}\n${body}`) };
       }
     },
   };
+  return adapter;
 }
 
 /** 设置页「检查」：读得到设置吗、OneBot 在线吗、控制台连得上吗。 */

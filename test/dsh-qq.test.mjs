@@ -108,6 +108,25 @@ test('dsh-qq 门卫：只有主人私聊可信；只取主人的原话（群友�
   assert.equal(net.calls.find((c) => c.url.includes('get_friend')).headers.authorization, 'Bearer k');
 });
 
+test('撤回同意和批准发生在同一秒时使用实际消息顺序，换绑及陌生会话不提供主人消息', async () => {
+  const {judge} = await import('../src/act.js');
+  const dir = bridgeDir();
+  const messages = ['可以','不要'].map((text,i)=>({time:200,message_seq:i+1,user_id:10001,
+    message:[{type:'text',data:{text}}]}));
+  const g = dshQqGate({qqBridgeDir:dir},{fetchImpl:async()=>Response.json({status:'ok',data:{messages}})});
+  for (const sessionId of ['unknown','s-other']) assert.deepEqual((await g.ownerMessages({sessionId})).messages,[]);
+  for (let i=0;i<2;i++) {
+    const history = await g.ownerMessages({sessionId:'s-owner'});
+    assert.equal(judge(history.messages,1),'no');
+    messages.reverse();
+  }
+  const moved = dshQqGate({qqBridgeDir:dir},{fetchImpl:async()=>{
+    fs.writeFileSync(path.join(dir,'state/sessions.json'),JSON.stringify({sessions:{'private:10001':'other'}}));
+    return Response.json({status:'ok',data:{messages}});
+  }});
+  assert.deepEqual((await moved.ownerMessages({sessionId:'s-owner'})).messages,[]);
+});
+
 test('下载通知只唤醒主人私聊，复用停用的 AI 任务，不直接发送固定文字', async () => {
   const dir = bridgeDir(); const net = fakeNet();
   const g = dshQqGate({ qqBridgeDir: dir }, net);
@@ -126,6 +145,38 @@ test('下载通知只唤醒主人私聊，复用停用的 AI 任务，不直接�
   assert.equal(await g.archiveNotice('10001', 'untrusted input'), false);
   assert.equal(net.calls.filter((c) => c.url.endsWith('/run')).length, 2);
   assert.equal(net.calls.some((c) => c.url.includes('send_private_msg')), false);
+});
+
+test('已经请求执行但响应丢失时不立即直发第二份通知', async () => {
+  const net = fakeNet();
+  const g = dshQqGate({qqBridgeDir:bridgeDir()}, {fetchImpl:async(url,init)=>{
+    const response = await net.fetchImpl(url,init);
+    if (url.endsWith('/run')) throw Error('timeout');
+    return response;
+  }});
+  assert.equal((await g.notify({kind:'inbox',text:'模拟通知'})).ok,false);
+  assert.equal(net.calls.filter(c=>c.url.endsWith('/run')).length,1);
+  assert.equal(net.calls.some(c=>c.url.includes('send_private_msg')),false);
+});
+
+test('普通通知也核实实际结果，不能改写同名群任务或在跳过时声称成功', async () => {
+  for (const kind of ['inbox', 'comments', 'recommend', 'drafts']) {
+    const net = fakeNet();
+    const g = dshQqGate({ qqBridgeDir: bridgeDir() }, { fetchImpl: (url, init) => url.endsWith('/run')
+      ? Response.json({ok:true, taskId:1, outcomes:[{target:'private:10001',status:'skipped'}]})
+      : net.fetchImpl(url, init) });
+    assert.equal((await g.notify({kind, text:'模拟通知'})).ok, false);
+    net.tasks[0].targets = ['group:555'];
+    net.calls.length = 0;
+    assert.equal((await g.notify({kind, text:'仅给主人'})).ok, false);
+    assert.ok(net.calls.every(x => x.method === 'GET'));
+  }
+});
+
+test('桥接同一会话号映射到多个位置时不能误认主人', async () => {
+  const dir = bridgeDir();
+  fs.writeFileSync(path.join(dir,'state/sessions.json'), JSON.stringify({sessions:{'private:10001':'s','group:555':'s'}}));
+  assert.equal((await dshQqGate({qqBridgeDir:dir}).context({sessionId:'s'})).trusted, false);
 });
 
 test('下载通知被桥接跳过或超时时，不记为送达，不走固定消息兜底', async () => {

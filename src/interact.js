@@ -38,26 +38,30 @@ export async function ownerName(client, cfg) {
 
 /** 工具执行上下文里的会话 id（不同版本字段名不一样，挨个试）。 */
 export function sessionIdOf(exec) {
-  const s = exec?.agent?.session ?? exec?.session;
-  for (const k of ['id', 'sessionId', 'key']) if (s && typeof s[k] === 'string' && s[k]) return s[k];
-  return '';
+  const agent = exec?.agent?.session;
+  const session = exec?.session;
+  return [agent?.id, agent?.sessionId, agent?.header?.id, session?.id, session?.sessionId,
+    session?.header?.id, exec?.sessionId, agent?.key, session?.key]
+    .find(x => typeof x === 'string' && x) ?? '';
 }
 
 /** 写操作用的客户端：已登录，并补齐设备标识（见 device.js）。 */
-export async function writeClient(cfg) {
+export async function writeClient(cfg, signal) {
+  signal?.throwIfAborted();
   const cred = loadCredential();
   if (!cred) throw new InputError('B站没登录，先在设置页扫码登录（建议用小号）');
   const client = makeClient({ ...cfg, useLogin: true }).client;
   await ensureDevice(client);
   // 频率等待、签名、上传表情包等步骤都可能跨过暂停或换号。实际 POST 前最后检查一次。
   client.beforeWrite = () => {
+    if (signal?.aborted) throw new ActError('本轮已取消，未执行后续写操作');
     if (loadConfig().writePaused) throw new ActError('主人在设置页按了「全部停下」');
     if (loadCredential()?.cookies?.SESSDATA !== client.cookies.SESSDATA) throw new ActError('登录状态已改变，请重新发起操作');
   };
   return client;
 }
 
-const opts = (cfg, client, exec, extra = {}) => ({ cfg, client, sessionId: sessionIdOf(exec), session: exec?.agent?.session ?? null, approve: nativeApprover(exec), via: 'tool', ...extra });
+const opts = (cfg, client, exec, extra = {}) => ({ cfg, client, signal: exec?.signal, sessionId: sessionIdOf(exec), session: exec?.agent?.session ?? exec?.session ?? null, approve: nativeApprover(exec), via: 'tool', ...extra });
 
 async function afterSent(r, inboxId, note = '') {
   if (r.status === 'sent' && inboxId) await markStored([inboxId], 'done');
@@ -77,7 +81,7 @@ export function prepareText(kind, raw, cfg, { ownerName: name = '', mention = fa
 
 export async function likeTool(args, exec, { cfg = loadConfig() } = {}) {
   if (args.fav) return favTool({ url: args.url, like: true }, exec, { cfg });   // 老写法：点赞 + 收藏
-  const client = await writeClient(cfg);
+  const client = await writeClient(cfg, exec?.signal);
   const { v, url } = await resolveVideo(args.url, client);
   return request({ kind: 'like', payload: { aid: v.aid }, preview: `点赞《${clip(v.title, 40)}》`, target: { bvid: v.bvid, title: v.title, oid: String(v.aid), url }, audience: videoAudience(cfg, v.owner?.mid) }, opts(cfg, client, exec));
 }
@@ -88,7 +92,7 @@ export async function likeTool(args, exec, { cfg = loadConfig() } = {}) {
  */
 export async function favTool(args, exec, { cfg = loadConfig() } = {}) {
   const kind = args.action === 'remove' ? 'unfav' : 'fav';
-  const client = await writeClient(cfg);
+  const client = await writeClient(cfg, exec?.signal);
   const { v, url } = await resolveVideo(args.url, client);
   const why = clip(String(args.why ?? '').replace(/\s+/g, ' ').trim(), 60);
   const rel = await client.archiveRelation(v.aid).catch(() => null);
@@ -128,7 +132,7 @@ async function allowInbox(exec, cfg, gateOpts, action) {
 
 export async function commentTool(args, exec, { cfg = loadConfig(), gateOpts } = {}) {
   if (args.inbox && !await allowInbox(exec, cfg, gateOpts, '按编号回复')) return inboxDenied();
-  const client = await writeClient(cfg);
+  const client = await writeClient(cfg, exec?.signal);
   const name = await ownerName(client, cfg).catch(() => '');
   let kind = 'comment'; let target; let payload; let who = ''; let inboxId = ''; let audience;
   if (args.inbox) {
@@ -170,14 +174,14 @@ export async function commentTool(args, exec, { cfg = loadConfig(), gateOpts } =
 
 export async function dmTool(args, exec, { cfg = loadConfig() } = {}) {
   if (!cfg.ownerMid) return { status: 'refused', text: '没发：主人的 B站 UID 还没设置（设置页 → 互动），私信只能发给主人' };
-  const client = await writeClient(cfg);
+  const client = await writeClient(cfg, exec?.signal);
   let text; let note = '';
   try { ({ text, note } = prepareText('dm', args.text, cfg, { ownerName: await ownerName(client, cfg).catch(() => ''), client })); } catch (e) { if (e instanceof ActError) return { status: 'refused', text: `没发：${e.message}` }; throw e; }
   return afterSent(await request({ kind: 'dm', payload: { to: cfg.ownerMid, text }, preview: `私信主人：${clip(text, 60)}`, target: { to: String(cfg.ownerMid) }, audience: 'own' }, opts(cfg, client, exec)), '', note);
 }
 
 export async function postTool(args, exec, { cfg = loadConfig() } = {}) {
-  const client = await writeClient(cfg);
+  const client = await writeClient(cfg, exec?.signal);
   let text; let note = '';
   try { ({ text, note } = prepareText('post', args.text, cfg, { ownerName: await ownerName(client, cfg).catch(() => ''), client })); } catch (e) { if (e instanceof ActError) return { status: 'refused', text: `没发：${e.message}` }; throw e; }
   if (text.includes('@')) return { status: 'refused', text: '没发：动态里不 @ 人' };
@@ -206,7 +210,7 @@ export async function followTool(args, exec, { cfg = loadConfig() } = {}) {
   const why = String(args.why ?? '').replace(/\s+/g, ' ').trim();
   if (!why) throw new InputError('要写 why：为什么关注 / 取关（一句话，会记下来给主人看）');
   if (why.length > 60) throw new InputError('why 最多 60 个字');
-  const client = await writeClient(cfg);
+  const client = await writeClient(cfg, exec?.signal);
   const u = await resolveFollowTarget(client, args.up);
   if (!(u?.mid > 0)) throw new InputError('没找到这个 UP 主');
   if (u.mid === Number(client.cookies.DedeUserID)) return { status: 'refused', text: '没关注：不能关注自己' };
@@ -235,7 +239,7 @@ export async function confirmTool(args, exec, { cfg = loadConfig(), gateOpts } =
   const d = loadDrafts().list.find((x) => x.id === id);
   if ((d?.kind === 'dm' || d?.payload?.inbox || d?.target?.engine === 'inbox') && !await allowInbox(exec, cfg, gateOpts, '处理关联草稿')) return inboxDenied();
   const decision = args.decision === 'drop' ? 'drop' : 'send';
-  const client = decision === 'send' ? await writeClient(cfg) : null;
+  const client = decision === 'send' ? await writeClient(cfg, exec?.signal) : null;
   return handleDraft(id, decision, opts(cfg, client, exec, { gateOpts }));
 }
 
@@ -279,7 +283,7 @@ async function handleWithEngine(st, cfg, { getAsk, now, selfMid, log, task, deps
     let res = { results: [] };
     if (batch.length) {
       task.phase = `判断 ${batch.length} 条消息`;
-      const client = await (deps.writeClient ?? writeClient)(cfg);
+      const client = await (deps.writeClient ?? writeClient)(cfg, task.signal);
       const name = await ownerName(client, cfg).catch(() => '');
       res = await processBatch(batch, {
         cfg, signal, ask: getAsk?.('inbox') ?? null, client, selfMid, ownerName: name, st: est, now, deps,

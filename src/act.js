@@ -574,6 +574,7 @@ export function confirm(draftId, decision, options = {}) {
 }
 
 async function confirmLocked(draftId, decision, options) {
+  if (options.signal?.aborted) return { status: 'refused', cancelled: true, text: '本轮已取消，草稿未处理' };
   const { client, sessionId = '', via = 'tool', draftsFile = DRAFTS_FILE, auditFile = ACTIONS_FILE, gateOpts } = options;
   let cfg = currentConfig(options.cfg);
   let now = options.now ?? Date.now();
@@ -604,6 +605,7 @@ async function confirmLocked(draftId, decision, options) {
   if (via !== 'ui') {
     if (gateKind(cfg, gateOpts) === 'builtin') return { status: 'refused', text: `没法确认主人同意了：没接门卫。草稿 #${d.id} 要主人在设置页里点同意。` };
     const msgs = await ownerMessages(cfg, sessionId || d.sessionId, d.createdAt, gateOpts);
+    if (options.signal?.aborted) return { status: 'refused', cancelled: true, text: '本轮已取消，草稿未处理' };
     if (!msgs) return { status: 'refused', text: '门卫没响应，没法确认主人同意了，草稿先留着。' };
     // 不带编号的表态只对最新那条待同意的草稿有效
     const newest = Math.max(...drafts.list.filter((x) => x.status === 'pending').map((x) => x.id));

@@ -321,7 +321,7 @@ export async function apply(ctx) {
     };
     const reg = (spec, execute, safe = true) => disposers.push(ctx.tools.register(defineTool({ ...spec, execute, isConcurrencySafe: () => safe })));
     // 看视频、放大看、逛先过「谁叫的」（origin.js）：群里按是谁叫的定看不看、怎么看
-    const whoOf = (exec) => ({ sessionId: sessionIdOf(exec), session: exec?.agent?.session ?? null });
+    const whoOf = (exec) => ({ sessionId: sessionIdOf(exec), session: exec?.agent?.session ?? exec?.session ?? null });
     const gated = (row, fn) => guarded(row, fn, { whoOf, loadConfig });
     reg(specs.look, run(gated('look', look), 'bili-look', '看'));
     reg(specs.zoom, run(gated('zoom', lookZoom), 'bili-zoom', '看'));
