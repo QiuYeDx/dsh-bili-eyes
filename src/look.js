@@ -19,6 +19,7 @@ import { danmakuStats, parseDanmaku } from './danmaku.js';
 import { parseInput, resolveShort, canonicalUrl, InputError } from './url.js';
 import { record } from './history.js';
 import { rememberUp } from './seen-ups.js';
+import { rememberOwnerSeen } from './owner-seen.js';
 import { mediaBins, downloadVideo, directStream, ffmpegReady } from './media.js';
 
 const NO_FFMPEG = '这台电脑没有 ffmpeg，画面没法看，只有文字信息（主人可以在设置页「概览」里一键下载 ffmpeg）';
@@ -553,6 +554,7 @@ export function tracked(kind, impl, describe) {
       const { up, ...meta } = r.meta ?? {};
       // 她自己看的才算「看过这个 UP 主」（设置页试看是主人在看）
       if (kind === 'look' && up?.mid && source !== 'ui') rememberUp({ ...up, bvid: meta.bvid, title: meta.title, how: 'look' });
+      if (kind === 'look' && source === 'ui') rememberOwnerSeen(meta.bvid, 'look');
       // 设置页里刷列表只是主人在翻，不记（每次打开「刷列表」都会读一次，记下来会把记录刷满）
       // origin：「谁叫的」（origin.js 套在她调用的工具外面时给）
       const ask = opts.origin ? { ask: opts.origin } : {};

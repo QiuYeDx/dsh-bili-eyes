@@ -72,7 +72,7 @@ export function makeHandlers(client, refs, { loggedIn, seen = {}, maxSeconds = 3
   };
   const list = (items, label) => {
     const xs = items.filter((x) => x.bvid && !seen[x.bvid] && !(x.seconds > maxSeconds)).slice(0, 8);
-    return xs.length ? `${label}：\n${xs.map((x) => videoLine(refs, x)).join('\n')}` : `${label}：没有新的（逛过的、太长的已去掉）`;
+    return xs.length ? `${label}：\n${xs.map((x) => videoLine(refs, x)).join('\n')}` : `${label}：没有新的（逛过的、主人看过的、太长的已去掉）`;
   };
   const ORDERS = { relevance: 'totalrank', newest: 'pubdate', views: 'click' };
   return {

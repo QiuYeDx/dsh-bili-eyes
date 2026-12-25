@@ -206,6 +206,10 @@ export const byWake = (x, cfg) => x.kind === 'dm' || isOwnerItem(x, cfg) || cfg.
 /** 交给评论引擎的：不叫醒她的那些，而且档位是「只告诉主人」或「插件按权限表回」（「只记下来」不交）。 */
 export const byEngine = (x, cfg) => !byWake(x, cfg) && (cfg.inboxReplyMode === 'notify' || cfg.inboxReplyMode === 'engine');
 
+/** 主人在哪些视频下找过她、私信分享过哪些视频：这些主人肯定看过。 */
+export const ownerVideos = (items, cfg) => items.filter((x) => isOwnerItem(x, cfg))
+  .flatMap((x) => [x.where?.bvid, ...(String(x.text ?? '').match(/BV[0-9A-Za-z]{10}/g) ?? [])]).filter(Boolean);
+
 /** 把还没转达的交给门卫；按每小时上限节流。返回转达了几条。 */
 export async function deliver(state, cfg, { now = Date.now(), signal, notifyImpl = notify } = {}) {
   const pending = state.items.filter((x) => x.status === 'new' && byWake(x, cfg));

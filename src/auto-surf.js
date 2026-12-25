@@ -15,6 +15,7 @@ import path from 'node:path';
 import { DATA_DIR, loadConfig, permFor } from './config.js';
 import { clip } from './look.js';
 import { pubNote, PUB_RULE } from './pubdate.js';
+import { reached, rememberOwnerSeen } from './owner-seen.js';
 import { surf, parseJsonArray } from './surf.js';
 import { request, checkText, readAudit } from './act.js';
 import { emoteGuide, tidyEmotes, hasWords, promptLine } from './emote.js';
@@ -206,7 +207,7 @@ let running = false;
  * @param {{cfg?, ask, log?, now?, reason?:'schedule'|'manual', deps?:{surf, request, notify, writeClient, ownerName}}} o
  */
 export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, now = Date.now(), reason = 'schedule', deps = {} } = {}) {
-  const d = { surf, request, notify, writeClient, ownerName, readAudit: () => readAudit(2000), ...deps };
+  const d = { surf, request, notify, writeClient, ownerName, readAudit: () => readAudit(2000), rememberOwnerSeen, ...deps };
   if (running) return { at: now, busy: true, ok: false, error: '上一次还没逛完', picks: [], comments: [] };
   if (pausedTasks().has('auto')) return { at: now, paused: true, ok: false, error: '自己逛已暂停，请在任务中心恢复', picks: [], comments: [] };
   const task = beginTask('auto', '浏览视频');
@@ -315,7 +316,9 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
       const x = items[rec2.i - 1];
       const url = `https://www.bilibili.com/video/${x.bvid}`;
       rec.recommend = { bvid: x.bvid, title: x.title, why: rec2.why, ways: {} };
+      const told = (way) => { if (reached(rec.recommend.ways[way])) d.rememberOwnerSeen(x.bvid, 'recommend'); };   // 推荐到了的以后不再推
       if (ways.includes('comment')) rec.recommend.ways.comment = name ? (rec.comments.find((c) => c.bvid === x.bvid && c.mention)?.status ?? 'failed') : 'no-owner';
+      told('comment');
       if (ways.includes('dm')) {
         if (!cfg.ownerMid) rec.recommend.ways.dm = 'no-owner';
         else {
@@ -324,6 +327,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
             rec.recommend.ways.dm = (await paced(d, { kind: 'dm', payload: { to: cfg.ownerMid, text }, preview: `私信主人推荐《${clip(x.title, 30)}》`, target: { to: String(cfg.ownerMid), bvid: x.bvid, title: x.title }, audience: 'own' }, opt)).status;
           } catch (e) { rec.recommend.ways.dm = `failed：${clip(e?.message ?? e, 80)}`; }
         }
+        told('dm');
       }
       signal.throwIfAborted();
       if (ways.includes('notify')) {
@@ -332,6 +336,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
           const text = `她刚才自己逛 B站，想推荐给主人：\n《${x.title}》${url}\n${pubNote(x.pubdate, now)}\n推荐语：${rec2.why}\n（UP：${x.author ?? '?'}；${clip(x.note, 120)}）`;
           rec.recommend.ways.notify = (await d.notify(cfg, text, [{ bvid: x.bvid, title: x.title, why: rec2.why, url }], { kind: 'recommend' })) ? 'ok' : 'failed';
         }
+        told('notify');
       }
     }
     // 「先问主人」的草稿：后台没人问主人，经门卫转达一句（主人在 QQ 里回一句「可以」，她就 bili_confirm）；没有门卫就留在「待同意」

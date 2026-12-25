@@ -205,3 +205,18 @@ test('dsh-qq 门卫：recentMessages 按会话取群或私聊的记录，自己�
   assert.deepEqual(calls, ['/get_group_msg_history', '/get_login_info', '/get_friend_msg_history']);
   assert.deepEqual(await g.recentMessages({ sessionId: 'nope' }), { chat: null, messages: [] });
 });
+
+test('主人发的、叫她逛到的视频记下来，以后不再推荐给主人；别人叫看的不记', async () => {
+  const { loadOwnerSeen } = await import('../src/owner-seen.js');
+  const ownerSeenFile = path.join(tmp, 'owner-seen-guarded.json');
+  const run = (row, messages, args, items) => guarded(row, async () => ({ text: 'x', pngs: [], items }), {
+    whoOf, loadConfig: () => cfgWith({ askLookOwner: 'off' }), deps: { ...deps(messages), ownerSeenFile },
+  })(args, { source: 'tool', exec: { sid: `os-${row}` } });
+  await run('look', [msg('1', '20002', `看 ${BV_A}`)], { url: BV_A });
+  assert.deepEqual(loadOwnerSeen(ownerSeenFile), {});
+  await run('look', [msg('1', '10001', `看 ${BV_B}`)], { url: BV_B });
+  assert.equal(loadOwnerSeen(ownerSeenFile)[BV_B].how, 'look', '设成不看，主人也还是看过');
+  await run('surf', [msg('2', '20002', '逛逛', { atSelf: true })], {}, [{ bvid: 'BV1aaaaaaaaa' }]);
+  await run('surf', [msg('2', '10001', '逛逛', { atSelf: true })], {}, [{ bvid: 'BV1bbbbbbbbb' }]);
+  assert.deepEqual(Object.keys(loadOwnerSeen(ownerSeenFile)).sort(), ['BV1bbbbbbbbb', BV_B].sort());
+});

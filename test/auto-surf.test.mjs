@@ -233,3 +233,50 @@ test('推荐老视频：写推荐语的模型和门卫转达都看得到发布�
   assert.match(q.user, /视频二 —— UP2\n发布时间：.*2 天前（新视频）/);
   assert.match(f.calls.notify[0].text, /发布时间：.*2 年多前（老视频，不是新出的/);
 });
+
+test('推荐到了才记成主人知道的；没转达成的以后还能再推', async () => {
+  const cfg = { ...DEFAULTS, autoSurfComment: false, autoSurfRecommend: 'notify', gateUrl: 'http://127.0.0.1:1/g' };
+  for (const [gateOk, want] of [[true, [['BV1bbbbbbbbb', 'recommend']]], [false, []]]) {
+    const f = fakes({ decision: { recommend: { i: 2, why: '好看', comment: '' } }, gateOk });
+    const got = [];
+    const r = await autoSurfOnce({ cfg, ask: f.ask, deps: { ...f.deps, rememberOwnerSeen: (bvid, how) => got.push([bvid, how]) } });
+    assert.ok(r.ok, r.error);
+    assert.deepEqual(got, want);
+  }
+});
+
+test('主人知道的视频：刚升级时从已有记录补出来；记下的不过期；文件坏了也能用', async () => {
+  const { loadOwnerSeen, rememberOwnerSeen } = await import('../src/owner-seen.js');
+  const dir = fs.mkdtempSync(path.join(tmp, 'owner-'));
+  const file = path.join(dir, 'owner-seen.json');
+  const bv = (c) => `BV1${c.repeat(9)}`;
+  assert.deepEqual(loadOwnerSeen(file), {});
+  fs.writeFileSync(path.join(dir, 'history.jsonl'), [
+    { at: 1, kind: 'look', source: 'tool', bvid: bv('a'), ask: { asker: 'owner' } },
+    { at: 2, kind: 'look', source: 'tool', bvid: bv('b'), ask: { asker: 'other' } },
+    { at: 3, kind: 'look', source: 'ui', bvid: bv('c') },
+    { at: 4, kind: 'surf', source: 'auto', title: '随便逛逛' },
+  ].map((x) => JSON.stringify(x)).join('\n'));
+  fs.writeFileSync(path.join(dir, 'auto-surf.json'), JSON.stringify({ runs: [
+    { at: 5, recommend: { bvid: bv('d'), ways: { notify: 'ok' } } },
+    { at: 6, recommend: { bvid: bv('e'), ways: { notify: 'failed', dm: 'failed：x' } } },
+    { at: 7, recommend: null },
+  ] }));
+  assert.deepEqual(Object.keys(loadOwnerSeen(file)).sort(), [bv('a'), bv('c'), bv('d')]);
+  rememberOwnerSeen([bv('f'), '', undefined, '乱写的'], 'inbox', { file, now: 8 });
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(Object.keys(saved).sort(), [bv('a'), bv('c'), bv('d'), bv('f')], '第一次写盘时把补出来的一起存下');
+  assert.deepEqual(saved[bv('f')], { at: 8, how: 'inbox' });
+  fs.writeFileSync(file, '{坏了');
+  assert.equal(Object.keys(loadOwnerSeen(file)).length, 3);
+});
+
+test('收件箱：主人在哪条视频下找她、私信分享了哪条，都算主人看过', async () => {
+  const { ownerVideos } = await import('../src/inbox.js');
+  const items = [
+    { kind: 'at', user: { mid: 42 }, owner: true, text: '看这个', where: { bvid: 'BV1aaaaaaaaa' } },
+    { kind: 'dm', user: { mid: 42 }, owner: true, text: '[分享] 标题 BV1bbbbbbbbb', where: { bvid: '' } },
+    { kind: 'at', user: { mid: 7 }, owner: false, text: 'BV1ccccccccc', where: { bvid: 'BV1ddddddddd' } },
+  ];
+  assert.deepEqual(ownerVideos(items, { ownerMid: 42 }), ['BV1aaaaaaaaa', 'BV1bbbbbbbbb']);
+});

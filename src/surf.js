@@ -18,6 +18,7 @@ import { DATA_DIR, loadConfig } from './config.js';
 import { InputError, makeClient, takeSearchQuota, tracked, fmtDur, fmtNum, clip, isAd } from './look.js';
 import { pubText, PUB_RULE } from './pubdate.js';
 import { rememberUp } from './seen-ups.js';
+import { loadOwnerSeen, OWNER_SEEN_FILE } from './owner-seen.js';
 import { taskSignal } from './task-state.js';
 import { BudgetError } from './model-usage.js';
 import { explore } from './surf-agent.js';
@@ -185,10 +186,10 @@ export async function summarize(ms, { ask, log = () => {} } = {}) {
 /**
  * 逛一圈。
  * @param {{direction?:string, picks?:number}} args
- * @param {{cfg?:object, ask?:Function|null, log?:Function, seenFile?:string, clientOverride?:object}} opts
+ * @param {{cfg?:object, ask?:Function|null, log?:Function, seenFile?:string, ownerSeenFile?:string, clientOverride?:object}} opts
  *   ask({system, user, maxTokens}) → Promise<string>：调一次模型；没有就传 null
  */
-async function surfImpl(args, { cfg = loadConfig(), commentsTool = cfg.commentsTool, source, ask = null, log = () => {}, seenFile = SEEN_FILE, clientOverride = null } = {}) {
+async function surfImpl(args, { cfg = loadConfig(), commentsTool = cfg.commentsTool, source, ask = null, log = () => {}, seenFile = SEEN_FILE, ownerSeenFile = OWNER_SEEN_FILE, clientOverride = null } = {}) {
   const signal = source === 'auto' ? taskSignal('auto') : null;
   signal?.throwIfAborted();
   const nextHint = `提示：想细看哪条就用 bili_look；想看评论区用 ${commentsName({ commentsTool })}。分享时用你自己的话说一两句、附链接，别贴这整段。${PUB_RULE}`;
@@ -202,6 +203,7 @@ async function surfImpl(args, { cfg = loadConfig(), commentsTool = cfg.commentsT
   const loggedIn = Boolean(client.cookies?.SESSDATA);
   takeSearchQuota(cfg, 2);
   surfRecent.push(now);
+  const ownerSeen = loadOwnerSeen(ownerSeenFile);   // 主人看过的、推荐过的，不管过了多久都不再挑
 
   // 顺着逛：要有能调工具的模型；失败（比如模型不支持工具）就退回固定流程
   const mode = args.mode === 'quick' || args.mode === 'explore' ? args.mode : cfg.surfMode;
@@ -209,7 +211,7 @@ async function surfImpl(args, { cfg = loadConfig(), commentsTool = cfg.commentsT
     try {
       const seenNow = loadSeen(seenFile, now);
       const t0 = Date.now();
-      const r = await explore({ direction, picks, taste: cfg.surfTaste }, { llm: ask.llm, sessionId: ask.sessionId, target: ask.target, effort: await ask.effort?.(), client, cfg, seen: seenNow, log });
+      const r = await explore({ direction, picks, taste: cfg.surfTaste }, { llm: ask.llm, sessionId: ask.sessionId, target: ask.target, effort: await ask.effort?.(), client, cfg, seen: { ...ownerSeen, ...seenNow }, log });
       if (r.picks.length) {
         for (const p of r.picks) { seenNow[p.bvid] = now; rememberUp({ mid: p.mid, name: p.author, bvid: p.bvid, title: p.title, how: 'surf' }); }
         saveSeen(seenNow, seenFile);
@@ -238,10 +240,10 @@ async function surfImpl(args, { cfg = loadConfig(), commentsTool = cfg.commentsT
     ])
     : await Promise.all([settle(client.recommend(Math.min(30, want))), settle(client.popular(Math.min(40, want)))]);
   const seen = loadSeen(seenFile, now);
-  const cands = pickCandidates(lists, { seen, maxSeconds: cfg.surfMaxSeconds, limit: want });
+  const cands = pickCandidates(lists, { seen: { ...ownerSeen, ...seen }, maxSeconds: cfg.surfMaxSeconds, limit: want });
   const where = direction ? `按「${direction}」搜` : (loggedIn ? '首页推荐 + 热门' : '热门（没登录，没有个性化推荐）');
   if (!cands.length) {
-    return { text: `${SURF_NOTE}\n这圈（${where}）没找到新的视频：要么都逛过了，要么 B站这会儿没返回。换个方向再逛。`, pngs: [], cached: false, meta: { title: direction || '随便逛逛', results: 0 } };
+    return { text: `${SURF_NOTE}\n这圈（${where}）没找到新的视频：要么都逛过了、或者主人已经看过了，要么 B站这会儿没返回。换个方向再逛。`, pngs: [], cached: false, meta: { title: direction || '随便逛逛', results: 0 } };
   }
 
   // 2. 挑

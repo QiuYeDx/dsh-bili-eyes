@@ -7,6 +7,7 @@ import { DATA_DIR, ASK_LEVELS, askLevelFor, friendQQs } from './config.js';
 import { sessionContext, recentMessages } from './gate.js';
 import { parseInput, resolveShort } from './url.js';
 import { record } from './history.js';
+import { rememberOwnerSeen } from './owner-seen.js';
 
 export const ORIGIN_WINDOW_MS = 30 * 60_000;   // 只看最近 30 分钟的消息
 const MAX_RESOLVE = 8;                           // 一次最多跟几个 b23 短链（要联网）
@@ -192,6 +193,8 @@ export function guarded(row, fn, { whoOf, loadConfig, deps = {} } = {}) {
     }
     let o;
     try { o = await judge(cfg, who, { row: row === 'zoom' ? 'look' : row, bvid, deps }); } catch { o = { asker: 'unknown', who: null, how: 'nogate', level: askLevelFor(cfg, row === 'zoom' ? 'look' : row, 'unknown'), chat: null }; }
+    const knows = (bvids, how) => { if (o.asker === 'owner') rememberOwnerSeen(bvids, how, { file: deps.ownerSeenFile }); };
+    knows(bvid, 'look');   // 主人发的、叫她看的：主人自己看过了，以后逛到不再推荐（设成不看的也算）
     let level = o.level;
     let note = '';
     const limit = dailyLimit(cfg, o.asker);
@@ -204,6 +207,7 @@ export function guarded(row, fn, { whoOf, loadConfig, deps = {} } = {}) {
     }
     const nextArgs = level === 'brief' ? (row === 'surf' ? { ...args, mode: 'quick' } : { ...args, brief: true }) : args;
     const r = await fn(nextArgs, { ...opts, origin: ask });
+    if (row === 'surf') knows((r.items ?? []).map((x) => x.bvid), 'surf');   // 主人叫她逛的，挑的都会跟主人说
     if (row === 'look' && level === 'full' && !r.cached && limit > 0 && o.who) quotaTake(o.who.id, deps);
     return note ? { ...r, text: `${r.text}\n${note}` } : r;
   };

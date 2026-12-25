@@ -7,12 +7,13 @@ import { InputError, makeClient, resolveVideo, clip, wellFormed } from './look.j
 import { request, confirm, checkText, loadDrafts, readAudit, ownFollows, ownFavs, ActError } from './act.js';
 import { resolveUp } from './feed.js';
 import { watchedUp } from './seen-ups.js';
+import { rememberOwnerSeen } from './owner-seen.js';
 import { parseInput } from './url.js';
 import { pausedTasks, beginTask } from './task-state.js';
 import { meter } from './model-usage.js';
 import { nativeApprover, sessionContext } from './gate.js';
 import { ensureDevice } from './device.js';
-import { loadInbox, saveInbox, checkInbox, deliver, inQuiet, formatInbox, inboxLock, markStored, byEngine } from './inbox.js';
+import { loadInbox, saveInbox, checkInbox, deliver, inQuiet, formatInbox, inboxLock, markStored, byEngine, ownerVideos } from './inbox.js';
 import { loadEngine, saveEngine, processBatch, reportLines, sendReport, engineLock } from './engine.js';
 import { tidyEmotes, droppedNote, hasWords, refreshIfStale } from './emote.js';
 import { pickSticker } from './sticker.js';
@@ -352,6 +353,7 @@ async function pollInboxLocked({ force = false, cfg = loadConfig(), now = Date.n
       r = await checkInbox(client, { cfg, signal, selfMid: Number(cred.cookies.DedeUserID) || 0, state: st, now });
       if (!r.error && !r.more) st.unread = key(await client.unread().catch(() => null));
       saveInbox(st);
+      rememberOwnerSeen(ownerVideos(r.added, cfg), 'inbox');
     }
     signal.throwIfAborted();
     const hold = quiet && cfg.inboxQuietMode === 'hold' && !force;

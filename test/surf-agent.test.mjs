@@ -148,3 +148,23 @@ test('发布时间：列表和打开视频时模型都看得到，挑中的带�
     assert.equal(out.items[0].pubdate, old, mode);
   }
 });
+
+test('主人看过的、推荐过的：两种逛法都不再出现，而且不混进「逛过的」', async () => {
+  const { surf } = await import('../src/surf.js');
+  const known = vid(1); const fresh = vid(2);
+  const ownerSeenFile = path.join(tmp, 'owner-seen.json');
+  fs.writeFileSync(ownerSeenFile, JSON.stringify({ [known.bvid]: { at: 1, how: 'look' } }));   // 很久以前的也算
+  const client = { ...fakeClient(), recommend: async () => [known, fresh], popular: async () => [], hotComments: async () => ({ hot: [] }) };
+  const llm = fakeLlm([
+    { calls: [['feed', { source: 'recommend' }]] }, { calls: [['open_video', { ref: 'V1' }]] },
+    { calls: [['finish', { picks: [{ ref: 'V1', note: 'ok' }] }]] },
+  ]);
+  const ask = Object.assign(async () => '[]', { llm, target });
+  for (const [mode, o] of [['explore', { ask }], ['quick', {}]]) {
+    const seenFile = path.join(tmp, `seen-owner-${mode}.json`);
+    const out = await surf({ mode, picks: 2 }, { cfg, source: 'ui', seenFile, ownerSeenFile, clientOverride: client, ...o });
+    assert.equal(out.meta.mode ?? 'quick', mode);
+    assert.deepEqual(out.items.map((x) => x.bvid), [fresh.bvid], mode);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(seenFile, 'utf8'))), [fresh.bvid], mode);
+  }
+});
