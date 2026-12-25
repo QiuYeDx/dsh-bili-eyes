@@ -120,3 +120,31 @@ test('顺着逛：连着 3 步没有新东西就收尾', async () => {
   assert.equal(llm.seen.length, 6);
   assert.equal(llm.seen.at(-1).tools, false);
 });
+
+test('发布时间：列表和打开视频时模型都看得到，挑中的带着 pubdate 交回；老视频不写成新的', async () => {
+  const old = Date.now() / 1000 - 800 * 86400;
+  const client = { ...fakeClient(), searchVideos: async () => ({ items: [vid(1, { pubdate: old })] }) };
+  const view = client.view;
+  client.view = async (q) => ({ ...await view(q), pubdate: old });
+  const turns = () => [
+    { calls: [['search', { query: 'x' }]] }, { calls: [['open_video', { ref: 'V1' }]] },
+    { calls: [['finish', { picks: [{ ref: 'V1', note: 'ok' }] }]] },
+  ];
+  const llm = fakeLlm(turns());
+  const r = await explore({ direction: 'x', picks: 1 }, { llm, target, client, cfg, trailsFile: path.join(tmp, 't6.json') });
+  const results = llm.seen[2].messages.filter((x) => x.role === 'tool').map((x) => x.content[0].text);
+  assert.equal(results.length, 2);
+  for (const t of results) assert.match(t, /发布，2 年多前/);
+  assert.equal(r.picks[0].pubdate, old);
+  // bili_surf 交回会话的摘要：顺着逛和固定流程都带发布时间和说话的规则
+  const { surf } = await import('../src/surf.js');
+  const ask = Object.assign(async () => '[]', { llm: fakeLlm(turns()), target });
+  const quick = { ...client, recommend: async () => [vid(1, { pubdate: old })], popular: async () => [], hotComments: async () => ({ hot: [] }) };
+  for (const [mode, o] of [['explore', { ask, clientOverride: client }], ['quick', { clientOverride: quick }]]) {
+    const out = await surf({ mode, picks: 1 }, { cfg, source: 'ui', seenFile: path.join(tmp, `seen-${mode}.json`), ...o });
+    assert.equal(out.meta.mode ?? 'quick', mode);
+    assert.match(out.text, /播放 \S+ · \d{4}-\d\d-\d\d 发布，2 年多前/, mode);
+    assert.match(out.text, /7 天内发布的才能说/, mode);
+    assert.equal(out.items[0].pubdate, old, mode);
+  }
+});

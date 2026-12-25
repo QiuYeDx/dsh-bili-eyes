@@ -217,3 +217,19 @@ test('一直被拦也只重试两次', async () => {
   assert.equal(f.calls.request.length, 3);
   assert.equal(slept.length, 2);
 });
+
+test('推荐老视频：写推荐语的模型和门卫转达都看得到发布时间，不会当成新出的', async () => {
+  const f = fakes({ decision: { comments: [], recommend: { i: 1, why: '考古到一个好东西', comment: '' } } });
+  const now = Date.now();
+  const { items } = await f.deps.surf();
+  items[0].pubdate = now / 1000 - 800 * 86400;
+  items[1].pubdate = now / 1000 - 2 * 86400;
+  let q;
+  const cfg = { ...DEFAULTS, autoSurfComment: false, autoSurfRecommend: 'notify', gateUrl: 'http://127.0.0.1:1/g' };
+  const r = await autoSurfOnce({ cfg, now, ask: async (x) => { q = x; return f.ask(); }, deps: f.deps });
+  assert.ok(r.ok, r.error);
+  assert.match(q.system, /7 天内发布的才能说/);
+  assert.match(q.user, /视频一 —— UP1\n发布时间：.*2 年多前（老视频，不是新出的/);
+  assert.match(q.user, /视频二 —— UP2\n发布时间：.*2 天前（新视频）/);
+  assert.match(f.calls.notify[0].text, /发布时间：.*2 年多前（老视频，不是新出的/);
+});

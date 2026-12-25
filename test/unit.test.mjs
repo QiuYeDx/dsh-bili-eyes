@@ -173,3 +173,22 @@ test('截断不会把 emoji 切成半个（半个代理对会让模型请求 400
   assert.equal(wellFormed('a😭b'), 'a😭b');
   assert.ok(clip(`${'x'.repeat(59)}😭😭`, 60).isWellFormed());
 });
+
+test('发布时间：带上多久以前；只有 7 天内的算新视频；没有就不猜', async () => {
+  const { pubText, pubNote } = await import('../src/pubdate.js');
+  const now = new Date(2026, 11, 23, 12).getTime();
+  const back = (days) => now / 1000 - days * 86400;
+  assert.equal(pubText(new Date(2023, 4, 1, 12).getTime() / 1000, now), '2023-05-01 发布，3 年多前');
+  assert.match(pubText(back(0.01), now), /刚刚$/);
+  assert.match(pubText(back(0.5), now), /，12 小时前$/);
+  assert.match(pubText(back(3), now), /，3 天前$/);
+  assert.match(pubText(back(65), now), /，约 2 个月前$/);
+  assert.match(pubText(back(364), now), /，约 12 个月前$/);
+  assert.match(pubText(back(370), now), /，约 1 年前$/);
+  assert.match(pubText(now / 1000 + 60, now), /刚刚$/, '本机时钟慢一点也不出负数');
+  for (const x of [0, undefined, null, NaN]) assert.equal(pubText(x, now), '');
+  assert.match(pubNote(back(3), now), /（新视频）$/);
+  assert.match(pubNote(back(30), now), /（不是新出的）$/);
+  assert.match(pubNote(back(800), now), /老视频，不是新出的，主人可能早就看过/);
+  assert.equal(pubNote(0, now), '发布时间：没拿到');
+});
