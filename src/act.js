@@ -428,7 +428,8 @@ export async function request(req, options = {}) {
     // 'cancelled' / 'unavailable'（没有窗口能弹卡片）：「先问主人」照常起草
   }
   return serialized(draftsFile, () => {
-    if (options.signal?.aborted) return { status: 'refused', cancelled: true, text: '本轮已取消' };
+    if (options.signal?.aborted || options.routeCurrent?.() === false)
+      return { status: 'refused', cancelled: true, text: '本轮已取消，或模型已切换' };
     cfg = currentConfig(cfg);
     now = options.now ?? Date.now();
     const latest = permFor(cfg, kind, audience);

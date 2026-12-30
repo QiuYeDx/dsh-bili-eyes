@@ -121,13 +121,15 @@ for (const [id, model, api] of routes) {
     const catalog = paths.map((dir) => path.join(dir, '@earendil-works/pi-ai/dist/providers/all.js')).find((f) => fs.existsSync(f));
     const { builtinProviders } = await import(pathToFileURL(catalog).href);
     const provider = builtinProviders().find((p) => p.id === id);
-    const entry = provider.getModels().find((m) => m.id === model);
+    // 本机目录会随宿主升级，固定测试样本下架时用同一服务商、同协议的可用模型。
+    const models = provider.getModels();
+    const entry = models.find((m) => m.id === model && m.api === api) ?? models.find(m => m.api === api);
     assert.equal(entry?.api, api);
     const piProvider = { ...provider, baseUrl, getModels: () => [{ ...entry, baseUrl }] };
     const profiles = new Map([[id, { piProvider, modelErrors: new Map(), configuredMaxTokens: new Map(), streamIdleTimeoutMs: 5000 }]]);
     const adapter = new PiAiAdapter({ profiles: () => profiles, resolveApiKey: async () => 'test-key' });
     const llm = { stream: (opts) => adapter.stream(opts), resolveModelInfo: (...args) => adapter.resolveModel(...args) };
-    const ask = makeAsk(llm, { session: { id: 'session-id' } }, { ...DEFAULTS, surfModel: id + '/' + model });
+    const ask = makeAsk(llm, { session: { id: 'session-id' } }, { ...DEFAULTS, surfModel: id + '/' + entry.id });
     assert.equal(await ask({ system: 'fixture', user: 'question', maxTokens: 100 }), 'ok');
     assert.equal(calls.length, 1);
     assert.match(JSON.stringify(calls[0].body), /question/);

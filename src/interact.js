@@ -1,6 +1,6 @@
 // 工具层：把模型给的参数（链接、rpid、收件箱编号）换成写操作要的参数，交给 act.js；收件箱轮询也在这里。
 import { randomUUID } from 'node:crypto';
-import { loadConfig, DEFAULTS, isFriend } from './config.js';
+import { loadConfig, currentConfig, DEFAULTS, isFriend } from './config.js';
 import { videoUp, videoAudience, replyAudience } from './audience.js';
 import { loadCredential } from './credential.js';
 import { InputError, makeClient, resolveVideo, clip, wellFormed } from './look.js';
@@ -380,24 +380,51 @@ async function pollInboxLocked({ force = false, cfg = loadConfig(), now = Date.n
 // ── 模型调用（bili_surf 用）────────────────────────────────────────────────
 /**
  * 拼一个 ask({system, user, maxTokens}) → Promise<string>。
- * 模型：设置里的 surfModel → 调用它的会话正在用的 → 宿主默认；都没有返回 null（surf 会退回不用模型）。
+ * 明确指定优先。自动任务读取 DSH 默认值，工具线程不再把上次请求头当成默认值。
  */
-/** 用哪个模型：设置里的 surfModel → 调用它的会话正在用的 → 宿主默认。都没有返回 null。 */
 export function modelTarget(llm, exec, cfg, host = null) {
   if (!llm?.stream) return null;
-  let target = null;
-  const m = /^([^\s/]+)\/(\S+)$/.exec(cfg.surfModel || '');
-  if (m) target = { provider: m[1], model: m[2] };
-  if (!target) {
-    try { const c = exec?.agent?.session?.requestHeader?.()?.config; if (c?.provider && c?.model) target = { provider: c.provider, model: c.model }; } catch { /* 拿不到就下一个 */ }
+  const fixed = String(cfg.surfModel ?? '').trim();
+  if (fixed && fixed !== 'follow') {
+    const match = /^([^\s/]+)\/(\S+)$/.exec(fixed);
+    return match ? { provider: match[1], model: match[2] } : null;
   }
-  if (!target) {
-    try { const o = exec?.agent?.options; if (o?.provider && o?.model) target = { provider: o.provider, model: o.model }; } catch { /* 同上 */ }
+  try {
+    const defaults = host?.get?.('agentDefaultModel');
+    // 老宿主没有默认模型服务时，才用当前会话。默认模型服务明确返回空时不能重用旧选择。
+    const sel = defaults?.currentSelection ? defaults.currentSelection()
+      : exec?.agent?.model?.current?.() ?? exec?.agent?.session?.requestHeader?.()?.config ?? exec?.agent?.options;
+    return sel?.provider && sel.model ? { provider: sel.provider, model: sel.model } : null;
+  } catch { return null; }
+}
+
+// 每个任务只向一个目标发送。下一轮或下一批会重新创建 ask。
+function scopedModel(llm, cfg, scope, target, current) {
+  const measured = meter(llm, cfg, scope);
+  let omitTemperature = false;
+  const changed = () => Object.assign(new Error('模型已切换，本次任务停止，下一次按新选择运行'), { code: 'MODEL_CHANGED' });
+  async function* stream(opts) {
+    for (let pass = 0; ; pass++) {
+      if (!current() || opts.provider !== target.provider || opts.model !== target.model) throw changed();
+      const input = { ...opts };
+      if (omitTemperature || pass) delete input.temperature;
+      let emitted = false;
+      const retry = (e) => !emitted && !pass && input.temperature != null && !opts.signal?.aborted &&
+        ['UNSUPPORTED_OPTION','INVALID_REQUEST'].includes(e?.code) && /temperature/i.test(e?.message ?? '');
+      try {
+        let again = false;
+        for await (const ch of measured.stream(input)) {
+          if (ch.type === 'finish' && !current()) throw changed();
+          if (ch.type === 'finish' && ch.reason?.kind === 'error' && retry(ch.reason.failure)) { again = true; break; }
+          if (ch.type !== 'usage') emitted = true;
+          if (pass && ch.type === 'finish' && ch.reason?.kind === 'stop') omitTemperature = true;
+          yield ch;
+        }
+        if (!again) return;
+      } catch (e) { if (!retry(e)) throw e; }
+    }
   }
-  if (!target) {
-    try { const sel = host?.get?.('agentDefaultModel')?.currentSelection?.(); if (sel?.provider && sel?.model) target = { provider: sel.provider, model: sel.model }; } catch { /* 同上 */ }
-  }
-  return target;
+  return { stream, stats: measured.stats };
 }
 
 /**
@@ -414,9 +441,17 @@ export async function lowestEffort(llm, target) {
 
 export function makeAsk(llm, exec, cfg, host = null, scope = 'surf') {
   const comments = scope === 'guard' || scope === 'inbox';
-  const target = modelTarget(llm, exec, comments && cfg.engineModel ? { ...cfg, surfModel: cfg.engineModel } : cfg, host);
+  const resolve = () => {
+    const live = currentConfig(cfg);
+    return modelTarget(llm, exec, comments && live.engineModel ? { ...live, surfModel: live.engineModel } : live, host);
+  };
+  const target = resolve();
   if (!target) return null;
-  const measured = meter(llm, cfg, scope);
+  const current = () => {
+    const next = resolve();
+    return next?.provider === target.provider && next.model === target.model;
+  };
+  const measured = scopedModel(llm, cfg, scope, target, current);
   // 仅用于模型路由，后台会话号不参与门卫判断或写操作授权。
   const id = sessionIdOf(exec) || exec?.agent?.session?.header?.id || exec?.session?.header?.id;
   const sessionId = typeof id === 'string' && id.trim() && !/[\r\n]/.test(id) ? id : 'bili-eyes-' + randomUUID();
@@ -434,6 +469,7 @@ export function makeAsk(llm, exec, cfg, host = null, scope = 'surf') {
     return out;
   };
   // bili_surf 的「顺着逛」要自己多轮调模型：把模型服务和目标挂在 ask 上带过去
+  ask.current = current;
   ask.sessionId = sessionId;
   ask.llm = measured;
   ask.usage = measured.stats;

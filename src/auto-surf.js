@@ -195,6 +195,7 @@ const MAX_PACE_S = 90;   // 再久就不等了，照实记成被拦下（主人�
 async function paced(d, req, opt) {
   for (let i = 0; ; i += 1) {
     opt.signal.throwIfAborted();
+    opt.checkRoute?.();
     const res = await d.request(req, opt);
     if (res?.status !== 'refused' || !(res.wait > 0) || res.wait > MAX_PACE_S || i >= 2) return res;
     await d.sleep((res.wait + 1) * 1000);
@@ -210,6 +211,9 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
   const d = { surf, request, notify, writeClient, ownerName, readAudit: () => readAudit(2000), rememberOwnerSeen, ...deps };
   if (running) return { at: now, busy: true, ok: false, error: '上一次还没逛完', picks: [], comments: [] };
   if (pausedTasks().has('auto')) return { at: now, paused: true, ok: false, error: '自己逛已暂停，请在任务中心恢复', picks: [], comments: [] };
+  const checkRoute = () => {
+    if (ask?.current?.() === false) throw new Error('模型已切换，停止本轮自动互动');
+  };
   const task = beginTask('auto', '浏览视频');
   const { signal } = task;
   if (!deps.sleep) d.sleep = (ms) => wait(ms, undefined, { signal });
@@ -218,7 +222,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
   try {
     if (!ask) throw new Error('没有可用的模型（DSH 里没有默认模型，或设置里的模型写错了）');
     const r = await d.surf({ picks: cfg.surfPicks }, { cfg, ask, log, source: 'auto' });
-    signal.throwIfAborted();
+    signal.throwIfAborted(); checkRoute();
     const items = r.items ?? [];
     rec.picks = items.map((x) => ({ bvid: x.bvid, title: x.title }));
     rec.steps = r.meta?.steps ?? 0;
@@ -234,7 +238,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
     const sys = decideSystem(cfg, parts) + (maxComments || parts.post ? promptLine(emoteGuide(cfg, { forTool: false })) : '');
     task.phase = '生成互动决策';
     const dec = parseDecision(await ask({ system: sys, user: items.every((x) => x.note) ? material : `${material}\n\n（逛的过程：${clip(r.text, 1500)}）`, maxTokens: 700 }), items.length);
-    signal.throwIfAborted();
+    signal.throwIfAborted(); checkRoute();
     task.phase = '执行允许的互动';
     const comments = dec.comments.slice(0, maxComments);
     const rec2 = ways.length ? dec.recommend : null;
@@ -251,9 +255,9 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
       const cur = byVideo.get(rec2.i);
       byVideo.set(rec2.i, { text: cur ? cur.text : (rec2.comment || rec2.why), mention: true });
     }
-    const opt = { cfg, client, via: 'background', signal };
+    const opt = { cfg, client, via: 'background', signal, checkRoute, routeCurrent:ask?.current };
     for (const [i, c] of byVideo) {
-      signal.throwIfAborted();
+      signal.throwIfAborted(); checkRoute();
       const x = items[i - 1];
       try {
         const tidy = tidyEmotes(c.text, cfg).text;   // 去掉不能用的表情
@@ -272,7 +276,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
     const target = (x, v, extra = {}) => ({ bvid: x.bvid, title: x.title, oid: String(v.aid), url: `https://www.bilibili.com/video/${x.bvid}`, ...extra });
     rec.likes = []; rec.favs = [];
     for (const i of likes) {
-      signal.throwIfAborted();
+      signal.throwIfAborted(); checkRoute();
       const x = items[i - 1];
       try {
         const v = await viewOf(x);
@@ -284,7 +288,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
       } catch (e) { rec.likes.push({ bvid: x.bvid, title: x.title, status: 'failed', result: clip(e?.message ?? e, 120) }); }
     }
     for (const f of favs) {
-      signal.throwIfAborted();
+      signal.throwIfAborted(); checkRoute();
       const x = items[f.i - 1];
       const why = clip(f.why.replace(/\s+/g, ' '), 60);
       try {
@@ -296,7 +300,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
         rec.favs.push({ bvid: x.bvid, title: x.title, why, status: res.status, result: clip(res.text, 120) });
       } catch (e) { rec.favs.push({ bvid: x.bvid, title: x.title, why, status: 'failed', result: clip(e?.message ?? e, 120) }); }
     }
-    signal.throwIfAborted();
+    signal.throwIfAborted(); checkRoute();
     if (post) {
       const x = items[post.i - 1];
       try {
@@ -310,7 +314,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
     }
     for (const c of rec.comments) if (c.status === 'draft') drafts.push({ id: c.draftId, preview: `在《${clip(c.title, 30)}》下评论：${clip(c.text, 60)}` });
 
-    signal.throwIfAborted();
+    signal.throwIfAborted(); checkRoute();
     task.phase = '转达推荐和草稿';
     if (rec2) {
       const x = items[rec2.i - 1];
@@ -329,7 +333,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
         }
         told('dm');
       }
-      signal.throwIfAborted();
+      signal.throwIfAborted(); checkRoute();
       if (ways.includes('notify')) {
         if (gateKind(cfg) === 'builtin') rec.recommend.ways.notify = 'no-gate';
         else {
@@ -340,7 +344,7 @@ export async function autoSurfOnce({ cfg = loadConfig(), ask, log = () => {}, no
       }
     }
     // 「先问主人」的草稿：后台没人问主人，经门卫转达一句（主人在 QQ 里回一句「可以」，她就 bili_confirm）；没有门卫就留在「待同意」
-    signal.throwIfAborted();
+    signal.throwIfAborted(); checkRoute();
     if (drafts.length) {
       rec.drafts = { ids: drafts.map((x) => x.id), notify: 'no-gate' };
       if (gateKind(cfg) !== 'builtin') {

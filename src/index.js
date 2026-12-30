@@ -4,6 +4,7 @@
 //   写：bili_like、bili_fav、bili_comment、bili_dm、bili_post、bili_follow、bili_confirm（默认全关，设置页逐项打开；规则在 act.js）
 // 工具结果 = 图片（附件）+ 文字素材。图片必须先经 ctx.attachments.saveImage() 提交才能放进结果。
 // 设置页源码在 ui/，构建到 src/client.js（DSH 设置侧边栏的「B站伙伴」），接口在 src/api.js。收件箱在后台定时查（interact.js）。
+import { acceptsToolImages } from './model-capability.js';
 import { look, lookZoom, find, InputError, wellFormed } from './look.js';
 import { feed, comments } from './feed.js';
 import { commentsName } from './tool-list.js';
@@ -313,6 +314,9 @@ export async function apply(ctx) {
     const run = (fn, prefix, verb) => async (args, exec) => {
       try {
         const r = await fn(args, { log, source: 'tool', exec, commentsTool, ask: prefix === 'bili-surf' ? makeAsk(llm, exec, loadConfig(), ctx) : null, llm: prefix === 'bili-surf' ? llm : null });
+        if (r.pngs?.length && !(await acceptsToolImages(llm, exec))) {
+          return { text: r.text + '\n当前会话无法接收图片，已省略画面，请只依据文字内容作答。', images: [] };
+        }
         return { text: r.text, images: await attach(r.pngs ?? [], prefix) };
       } catch (e) { return friendly(e, verb); }
     };

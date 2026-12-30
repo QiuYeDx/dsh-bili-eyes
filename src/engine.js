@@ -259,6 +259,7 @@ export async function processBatch(items, { cfg, ask, client, selfMid = 0, owner
       if (known.size !== todo.length) error = '模型返回不完整或格式不对';
     } catch (e) { budgetBlocked = e instanceof BudgetError; error = clip(e?.message ?? e, 120); }
   }
+  if (ask?.current?.() === false) return { results, error: '模型已切换，尚未处理的消息留给下次检查' };
   const entries = readAudit(2000);
   const chance = source === 'guard' ? cfg.guardChatChance : cfg.inboxChatChance;
 
@@ -330,10 +331,10 @@ export async function processBatch(items, { cfg, ask, client, selfMid = 0, owner
       gapSeconds: cfg.engGapSeconds,
     };
     // 请求前写入标记，调用方保存批次结果时再一并清除。
-    if (signal?.aborted) break;
+    if (signal?.aborted || ask?.current?.() === false) break;
     beforeSend?.(x);
     let r;
-    try { r = await d.request(req, { cfg, client, via: 'background', signal }); }
+    try { r = await d.request(req, { cfg, client, via: 'background', signal, routeCurrent:ask?.current }); }
     catch (e) { r = { status: 'failed', text: '发送结果待核实：' + clip(e?.message ?? e, 100) }; }
     if (r.cancelled) { decide(x, 'held', { why: '本轮已取消' }); break; }
     if (r.status === 'sent') decide(x, 'replied', { ...base, reply: text, result: clip(r.text, 120) });

@@ -70,7 +70,7 @@ export const DEFAULTS = Object.freeze({
   askOtherPerDay: 0,       // 别人每人每天最多让她新看几个（同上）
   askGroups: '',           // 个别群换一个预设：「群号:预设」，逗号或换行分开；预设见 ASK_PRESETS
   // 冲浪（bili_surf）
-  surfModel: '',           // 挑选和总结用的模型「provider/model」（空 = 跟调用它的会话一样）
+  surfModel: '',           // 挑选和总结用的模型「provider/model」（空 = 跟随 DSH 默认模型）
   surfTaste: '',           // 口味：喜欢看什么、不想看什么（给挑选那一步看）
   surfPicks: 3,            // 一圈挑几条
   surfCandidates: 24,      // 一圈先找多少候选
@@ -338,7 +338,7 @@ export const FIELDS = Object.freeze([
   { key: 'autoSurfDailyTokens', group: 'budget', type: 'int', min: 0, max: 1000000000, unit: 'Token', label: '自己逛每日预算', hint: '同时受插件总预算限制，包括手动点「现在逛一次」和互动决策。0 表示不限。' },
   { key: 'surfInputLimit', group: 'budget', type: 'int', min: 1000, max: 1000000, unit: 'Token', label: '每圈累计输入上限' },
   { key: 'surfOutputLimit', group: 'budget', type: 'int', min: 100, max: 100000, unit: 'Token', label: '每圈累计输出上限' },
-  { key: 'engineModel', group: 'budget', type: 'text', max: 120, pattern: /^[^\s/]+\/\S+$/, patternHint: '写成 provider/model', label: '评论引擎模型', hint: '守评论区和收件箱分类使用。留空沿用冲浪模型，再回退到 DSH 默认模型。' },
+  { key: 'engineModel', group: 'budget', type: 'text', max: 120, pattern: /^(?:follow|[^\s/]+\/\S+)$/, patternHint: '写成 provider/model 或 follow', label: '评论引擎模型', hint: '留空沿用冲浪选择。填 follow 始终跟随 DSH，或填 provider/model 固定评论模型。' },
   { key: 'tokenRates', group: 'budget', type: 'text', max: 4000, multiline: true, label: '每百万 Token 单价（元）', hint: '每行填 provider/model 普通输入 缓存读取 输出，空格分隔。缓存写入按普通输入估算，留空不估价。' },
   { key: 'cacheHours', group: 'limits', type: 'int', min: 0, max: 720, unit: '小时', label: '结果缓存多久', hint: '同一视频同一段再看直接用缓存；0 = 不用缓存' },
   { key: 'archiveOn', group: 'archive', type: 'bool', label: '允许保存到电脑', hint: '可在任务中心粘贴链接，也支持 dsh-qq 主人私聊。关闭后不再接单。' },
@@ -354,7 +354,7 @@ export const FIELDS = Object.freeze([
   { key: 'ytdlpPath', group: 'paths', type: 'exe', exe: 'yt-dlp', label: 'yt-dlp 路径', hint: '留空 = 在 PATH 上找' },
   { key: 'ffmpegPath', group: 'paths', type: 'exe', exe: 'ffmpeg', label: 'ffmpeg 路径', hint: '留空 = 在 PATH 上找' },
   { key: 'surfTaste', group: 'surf', type: 'text', max: 500, multiline: true, label: '口味', hint: '喜欢看什么、不想看什么，挑视频时参考。比如「爱看游戏剧情、冷门科普；不看带货和低俗」' },
-  { key: 'surfModel', group: 'surf', type: 'text', max: 120, pattern: /^[^\s/]+\/\S+$/, patternHint: '写成 provider/model', label: '挑选和总结用的模型', hint: '写成 provider/model；留空 = 跟调用它的会话用同一个模型' },
+  { key: 'surfModel', group: 'surf', type: 'text', max: 120, pattern: /^(?:follow|[^\s/]+\/\S+)$/, patternHint: '写成 provider/model 或 follow', label: '挑选和总结用的模型', hint: '留空跟随 DSH 默认模型，填写 provider/model 可固定。' },
   { key: 'surfPicks', group: 'surf', type: 'int', min: 1, max: 5, unit: '条', label: '一圈挑几条' },
   { key: 'surfCandidates', group: 'surf', type: 'int', min: 6, max: 60, unit: '条', label: '一圈先找多少候选' },
   { key: 'surfMaxSeconds', group: 'surf', type: 'int', min: 60, max: 36000, scale: 60, unit: '分钟', label: '候选视频最长', hint: '更长的不进候选' },
