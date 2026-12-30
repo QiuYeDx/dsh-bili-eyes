@@ -398,16 +398,21 @@ export function modelTarget(llm, exec, cfg, host = null) {
   } catch { return null; }
 }
 
+// 只在本次宿主运行期间记住经过验证的参数能力，不把它带到同名的其他站点。
+const temperatureOmissions = new WeakMap();
+
 // 每个任务只向一个目标发送。下一轮或下一批会重新创建 ask。
 function scopedModel(llm, cfg, scope, target, current) {
   const measured = meter(llm, cfg, scope);
-  let omitTemperature = false;
+  const key = JSON.stringify([target.provider, target.model]);
+  const learned = temperatureOmissions.get(llm) ?? new Set();
+  temperatureOmissions.set(llm, learned);
   const changed = () => Object.assign(new Error('模型已切换，本次任务停止，下一次按新选择运行'), { code: 'MODEL_CHANGED' });
   async function* stream(opts) {
     for (let pass = 0; ; pass++) {
       if (!current() || opts.provider !== target.provider || opts.model !== target.model) throw changed();
       const input = { ...opts };
-      if (omitTemperature || pass) delete input.temperature;
+      if (pass || learned.has(key)) delete input.temperature;
       let emitted = false;
       const retry = (e) => !emitted && !pass && input.temperature != null && !opts.signal?.aborted &&
         ['UNSUPPORTED_OPTION','INVALID_REQUEST'].includes(e?.code) && /temperature/i.test(e?.message ?? '');
@@ -417,7 +422,9 @@ function scopedModel(llm, cfg, scope, target, current) {
           if (ch.type === 'finish' && !current()) throw changed();
           if (ch.type === 'finish' && ch.reason?.kind === 'error' && retry(ch.reason.failure)) { again = true; break; }
           if (ch.type !== 'usage') emitted = true;
-          if (pass && ch.type === 'finish' && ch.reason?.kind === 'stop') omitTemperature = true;
+          // 成功请求工具也表示去掉温度的请求被接受。不要在每轮工具调用时再触发一次 400。
+          if (pass && ch.type === 'finish' && ['stop', 'tool-calls'].includes(ch.reason?.kind) && !opts.signal?.aborted)
+            learned.add(key);
           yield ch;
         }
         if (!again) return;

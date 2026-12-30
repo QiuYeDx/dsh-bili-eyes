@@ -58,6 +58,7 @@ test('只对明确拒收温度、未输出内容的请求重试一次',async()=>
   assert(!('temperature' in s.calls[1]));
   assert.equal(ask.usage.calls,2);
   assert.equal(ask.usage.errors,1);
+  s.route=b; // 未被验证过的同名模型仍须按原参数调用，其他错误不重试。
   s.fail='other';
   await assert.rejects(makeAsk(s.llm,null,DEFAULTS,s.ctx,'guard')(prompt),/other/);
   assert.equal(s.calls.length,3);
@@ -86,4 +87,49 @@ test('排到写锁时模型已经变化，不能提交上一站生成的动作',
   });
   assert.equal(r.cancelled,true);
   assert.equal(sent,0);
+});
+
+test('工具请求成功后同一模型跨轮、跨任务省略温度，不影响同名其他站点、其他模型或新宿主',async()=>{
+  const s=mock();
+  const responder=s.llm.stream;
+  s.llm.stream=async function* (o) {
+    for await (const chunk of responder(o)) {
+      if(chunk.type==='finish'&&chunk.reason?.kind==='stop')yield {type:'finish',reason:{kind:'tool-calls'}};
+      else yield chunk;
+    }
+  };
+  s.fail='Unsupported parameter temperature';
+  const ask=makeAsk(s.llm,null,DEFAULTS,s.ctx,'auto');
+  for(let step=0;step<3;step++)assert.equal(await ask(prompt),'ok');
+  assert.deepEqual(s.calls.map(x=>x.temperature),[0.3,undefined,undefined,undefined]);
+  assert.equal(ask.usage.errors,1);
+  assert.equal(ask.usage.calls,4);
+  assert.equal(await makeAsk(s.llm,null,DEFAULTS,s.ctx,'guard')(prompt),'ok');
+  assert.equal(s.calls.length,5);
+  assert(!('temperature' in s.calls.at(-1)));
+  s.fail=null;
+  for(const route of [b,{...a,model:'alt'}]) {
+    s.route=route;
+    await makeAsk(s.llm,null,DEFAULTS,s.ctx)(prompt);
+    assert.equal(s.calls.at(-1).temperature,0.3);
+  }
+  const newer=mock();
+  await makeAsk(newer.llm,null,DEFAULTS,newer.ctx)(prompt);
+  assert.equal(newer.calls[0].temperature,0.3);
+});
+
+test('去掉温度仍失败或输出后才失败，不标记该模型为拒收温度',async()=>{
+  const s=mock();
+  let outputFirst=false;
+  s.llm.stream=async function* (opts) {
+    s.calls.push(opts);
+    if(outputFirst) yield {type:'text-delta',text:'partial'};
+    yield {type:'finish',reason:{kind:'error',failure:{code:'INVALID_REQUEST',message:'temperature disabled'}}};
+  };
+  const ask=makeAsk(s.llm,null,DEFAULTS,s.ctx,'auto');
+  await assert.rejects(ask(prompt),/temperature disabled/);
+  assert.deepEqual(s.calls.map(x=>x.temperature),[0.3,undefined]);
+  outputFirst=true;
+  await assert.rejects(ask(prompt),/temperature disabled/);
+  assert.deepEqual(s.calls.map(x=>x.temperature),[0.3,undefined,0.3]);
 });
