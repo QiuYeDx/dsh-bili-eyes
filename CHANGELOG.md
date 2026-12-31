@@ -3,6 +3,17 @@
 这个文件记录 dsh-bili-eyes（B站伙伴）每个版本的变化，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 还没发布的改动写在最上面标着「（未发布）」的那一节，发版时换成日期，底下的链接改成指向 tag。
 
+## [0.11.4] - 未发布
+
+### 修正
+
+- 修复 [#10](https://github.com/QiuYeDx/dsh-bili-eyes/issues/10)：分镜任务的超时预算从入队开始，包含排队与处理时间。等待超过预算的任务直接返回，不会在调用结束后偷偷开始渲染；正在收尾的任务仍保留串行槽位，新分镜请求立即提示稍后再试，不影响已有缓存、同一健康任务的请求合并或出队后的限额检查。长视频超时后可等队列空闲，再用 `from/to` 分段查看。
+- 底层 dsh-video-storyboard 0.9.0 的分镜阶段仍不能由插件强制取消；设置页仍显示“正在停止”，实际退出后才继续串行执行。
+
+### 升级提示
+
+- 正式发布后，从 0.11.3 升级只需重启 DSH，不用重新适配 dsh-qq 或迁移配置。
+
 ## [0.11.3] - 2026-12-25
 
 ### 修正
@@ -306,6 +317,7 @@
 
 - `bili_look` / `bili_look_zoom`：看 B站视频。分镜图（格号烧在图上）+ 每格的时间和台词 + 标题、UP、标签、简介、热评、弹幕热词和最密集的时段；放大看某几秒。只读，只认 B站。
 
+[0.11.4]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.11.3...v0.11.4
 [0.11.3]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.11.2...v0.11.3
 [0.11.2]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/QiuYeDx/dsh-bili-eyes/compare/v0.11.0...v0.11.1
