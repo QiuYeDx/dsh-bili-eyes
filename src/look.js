@@ -375,7 +375,7 @@ async function lookImpl(args, { cfg = loadConfig(), source, log = () => {}, exec
     return await runVideo({ key, cfg, meta, timeout: timeoutFor(span, cfg.timeoutSeconds), signal }, render);
   } catch (e) {
     if (!(e instanceof VideoTimeout)) throw e;
-    const note = e.message + '，只有基本信息，没看到画面。';
+    const note = e.message + '，只有基本信息，没看到画面。等队列空闲后，可以用 bili_look 的 from/to（秒）分段查看长视频。';
     const text = [MATERIAL_NOTE, v.title, clip(v.desc, 160), note].join('\n');
     return { text, pngs: [], cached: false, meta: { ...meta, sheets: 0, note } };
   }

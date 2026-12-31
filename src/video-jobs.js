@@ -19,11 +19,19 @@ export function videoQueue() {
 export function cancelVideo(id) {
   const job = [...jobs.values()].find((j) => j.id === id);
   if (!job || job.controller.signal.aborted) return false;
-  job.controller.abort(new InputError('主人在设置页取消了视频任务'));
-  if (!job.started) jobs.delete(job.key);
+  abortJob(job, new InputError('主人在设置页取消了视频任务'));
   return true;
 }
 let tail = Promise.resolve();
+
+// 未开始的任务可以立刻释放名额；已开始的任务必须等 render 真正退出。
+// 用对象身份保护同 key 的后继任务，不让旧任务的清理误删新的任务。
+function abortJob(job, reason) {
+  if (job.controller.signal.aborted) return;
+  clearTimeout(job.timer);
+  if (!job.started && jobs.get(job.key) === job) jobs.delete(job.key);
+  job.controller.abort(reason);
+}
 
 function count(kind) {
   const cutoff = Date.now() - 3600000;
@@ -37,7 +45,7 @@ export function videoUsage(cfg) {
     maxPerHour: cfg.maxPerHour, zoomMax: cfg.maxPerHour * 2, capacity: cfg.videoQueueMax };
 }
 
-// 只有最后一位等待者取消时才终止共享任务。计时从出队开始，超时立即通知调用方。
+// 只有最后一位等待者取消时才终止共享任务。计时从入队开始，超时立即通知调用方。
 // 分镜库内不支持取消的阶段仍占用串行槽位，直到它真正结束，避免多个 ffmpeg 同时抢资源。
 function join(job, signal, shared) {
   job.waiters++;
@@ -54,10 +62,7 @@ function join(job, signal, shared) {
     const stop = () => done(reject, job.controller.signal.reason);
     const cancel = () => {
       done(reject, signal.reason);
-      if (!job.waiters) {
-        job.controller.abort(signal.reason);
-        if (!job.started) jobs.delete(job.key);
-      }
+      if (!job.waiters) abortJob(job, signal.reason);
     };
     signal?.addEventListener('abort', cancel, { once: true });
     job.controller.signal.addEventListener('abort', stop, { once: true });
@@ -81,36 +86,51 @@ export async function runVideo({ key, cfg, meta, kind = 'watch', timeout, signal
     stats.merged++;
     return join(same, signal, true);
   }
-  if (same || jobs.size >= (cfg.videoQueueMax ?? 8)) throw new InputError('分镜队列已满或正在结束上一次任务，请稍后再试');
+  // 已超时或取消的渲染可能还占着唯一的槽位；不要继续堆积新请求。
+  // 先查缓存及健康的同 key 请求，避免让已有可用结果或共享任务受影响。
+  if ([...jobs.values()].some((j) => j.started && j.controller.signal.aborted))
+    throw new VideoTimeout('上一条视频任务仍在收尾，暂时无法开始新分镜，请稍后再试');
+  if (same || jobs.size >= (cfg.videoQueueMax ?? 8)) throw new InputError('分镜队列已满，请稍后再试');
   const job = { id: randomUUID(), key, kind, at: Date.now(), waiters: 0,
     title: fileDuration == null ? meta.title : '本机视频', controller: new AbortController(), started: false };
   jobs.set(key, job);
-  job.promise = tail.then(async () => {
-    job.started = true;
-    const active = job.controller.signal;
+  const deadline = performance.now() + timeout * 1000;
+  const active = job.controller.signal;
+  const expire = () => {
+    if (active.aborted) return;
+    stats.timeouts++;
+    abortJob(job, new VideoTimeout(job.started
+      ? '视频处理超过 ' + timeout + ' 秒（含排队时间），底层任务可能仍在收尾'
+      : '视频排队超过 ' + timeout + ' 秒，尚未开始处理，请稍后再试'));
+  };
+  job.timer = setTimeout(expire, timeout * 1000);
+  const checkDeadline = () => {
+    if (performance.now() >= deadline) expire();
     active.throwIfAborted();
+  };
+  job.promise = tail.then(async () => {
+    checkDeadline();
+    job.started = true;
     const cached = hit();
     if (cached) return cached;
     const live = currentConfig(cfg);
     const limited = count(kind) >= live.maxPerHour * (kind === 'zoom' ? 2 : 1);
     applyEnv(cfg);
-    const timer = setTimeout(() => {
-      stats.timeouts++;
-      job.controller.abort(new VideoTimeout('视频处理超过 ' + timeout + ' 秒'));
-    }, timeout * 1000);
-    try {
-      const r = await render({ signal: active, limited, max: live.maxPerHour });
-      active.throwIfAborted();
-      if (r.pngs.length) {
-        counts[kind].push(Date.now());
-        stats.rendered++;
-        // 临时故障不覆盖接下来的重试机会。仍计入观看次数。
-        if (r.meta?.login !== 'unknown' && ![r.meta?.subtitle, r.meta?.transcript].some((s) => s?.endsWith('-failed')))
-          writeResult(key, r.text, r.pngs, currentConfig(cfg), r.meta);
-      }
-      return r;
-    } finally { clearTimeout(timer); }
-  }).finally(() => { if (jobs.get(key) === job) jobs.delete(key); });
+    checkDeadline();
+    const r = await render({ signal: active, limited, max: live.maxPerHour });
+    checkDeadline();
+    if (r.pngs.length) {
+      counts[kind].push(Date.now());
+      stats.rendered++;
+      // 临时故障不覆盖接下来的重试机会。仍计入观看次数。
+      if (r.meta?.login !== 'unknown' && ![r.meta?.subtitle, r.meta?.transcript].some((s) => s?.endsWith('-failed')))
+        writeResult(key, r.text, r.pngs, currentConfig(cfg), r.meta);
+    }
+    return r;
+  }).finally(() => {
+    clearTimeout(job.timer);
+    if (jobs.get(key) === job) jobs.delete(key);
+  });
   tail = job.promise.catch(() => {});
   return join(job, signal, false);
 }

@@ -26,7 +26,7 @@ export const DEFAULTS = Object.freeze({
   boardMode: 'standard',
   textMaxSheets: 2,
   maxSheets: 4,            // 一次最多几张分镜图
-  timeoutSeconds: 150,     // 分镜的最短超时；长视频会按时长自动放宽（最多 10 分钟），超时就只返回文字信息
+  timeoutSeconds: 150,     // 分镜的最短超时（含排队）；长视频会按时长自动放宽（最多 10 分钟）
   resultCacheMb: 512,
   videoQueueMax: 8,
   archiveOn: false,
@@ -317,7 +317,7 @@ export const FIELDS = Object.freeze([
   { key: 'textMaxSheets', group: 'watch', type: 'int', min: 1, max: 8, unit: '张', label: '文字高清最多几张', hint: '同时受分镜图总张数上限约束。需要细看局部时用放大看。' },
   { key: 'secondsPerCell', group: 'watch', type: 'int', min: 10, max: 600, unit: '秒', label: '每格大约覆盖多久', hint: '按时长估算张数上限，每张按 16 格计算，实际格数由画面变化决定' },
   { key: 'maxSheets', group: 'watch', type: 'int', min: 1, max: 8, unit: '张', label: '一次最多几张分镜图', hint: '实际张数和图片用量随视频内容和模型而变' },
-  { key: 'timeoutSeconds', group: 'watch', type: 'int', min: 30, max: 600, unit: '秒', label: '分镜最短超时', hint: '长视频按时长自动放宽（最多 10 分钟）；超时只给文字' },
+  { key: 'timeoutSeconds', group: 'watch', type: 'int', min: 30, max: 600, unit: '秒', label: '分镜最短超时', hint: '包含排队和处理时间；长视频按时长自动放宽（最多 10 分钟）；超时只给文字' },
   { key: 'textBudget', group: 'watch', type: 'int', min: 500, max: 20000, unit: '字', label: '返回文字的字数上限', hint: '一张图时；每多一张图再加 1000' },
   { key: 'comments', group: 'watch', type: 'int', min: 0, max: 20, unit: '条', label: '带几条热评', hint: '0 = 不带' },
   { key: 'danmaku', group: 'watch', type: 'bool', label: '带弹幕热词和最密集时段' },
