@@ -37,6 +37,7 @@ test('a yielding call and a later pickup render once and never mix another sessi
   const job=async()=>{const id=++n;await finish.promise;return {text:'view-'+id,pngs:[Buffer.alloc(2)]}};
   const first=await windows.view(data(),job);
   assert(first.pending);assert.equal(JSON.parse(first.text).reason,'incoming');
+  assert.match(JSON.parse(first.text).note,/没有附上时再查未读/);
   assert(!first.text.includes('10001'));
   const other=data({id:'fixture-video'});await windows.view(other,job);
   const outsider=data();outsider.origin.who.id='202';await windows.view(outsider,job);

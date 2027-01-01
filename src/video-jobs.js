@@ -189,7 +189,7 @@ export function groupVideoWindows(open, {ttl=120000,maxJobs=12,maxBytes=24*1024*
       if (out===inbound) {
         deferred=true;
         return {text:JSON.stringify({state:'pending',reason:'incoming',tool:exec.name,
-          note:'群里有人发来新消息，先看未读。分镜还在处理，不能说已看过。需要时用同一工具和原参数取回，不要循环查询。'}),
+          note:'先处理随附的群消息，没有附上时再查未读。分镜还在处理，不能说已看过。需要时用同一工具和原参数取回，不要循环查询。'}),
           pngs:[],pending:true};
       }
       if (out.error) throw out.error;
