@@ -385,6 +385,23 @@ async function lookImpl(args, { cfg = loadConfig(), source, log = () => {}, exec
  * 放大看某几秒（格子少、每格大，尽量从高清流取帧）。
  * @param {{url:string, from:number, to:number, cells?:number}} args
  */
+// A single zoom asks for a high-resolution frame track and may also need
+// the normal scan file. Keep the successful DASH response only for this
+// invocation and this exact part. Do not share signed URLs across jobs.
+export function zoomPlayback(client,bvid,cid,now=Date.now) {
+  let last,until=0;
+  return {
+    async playurl(id,part) {
+      if (id!==bvid || part!==cid) return client.playurl(id,part);
+      if (last && now()<until) return last;
+      const dash=await client.playurl(id,part);
+      if (dash?.video?.length) {last=dash;until=now()+30000;}
+      return dash;
+    },
+    forget(){last=undefined;until=0;}
+  };
+}
+
 async function lookZoomImpl(args, { cfg = loadConfig(), log = () => {}, exec, signal = exec?.signal } = {}) {
   signal?.throwIfAborted();
   const { client, cred } = makeClient(cfg);
@@ -403,12 +420,13 @@ async function lookZoomImpl(args, { cfg = loadConfig(), log = () => {}, exec, si
     if (!await ffmpegReady(cfg)) throw new InputError(NO_FFMPEG);
 
     // 取帧走高清直链（远程按需 seek，不整段下载）；时间轴、台词、音量用本地那份
+    const playback=zoomPlayback(client,video.v.bvid,video.cid);
     let frameSource = null;
     try {
-      frameSource = await directStream(client, { bvid: video.v.bvid, cid: video.cid, maxShort: login.state === 'ok' ? 1080 : 480 });
-    } catch (e) { log(`高清直链拿不到，用低清：${e.message}`); }
+      frameSource = await directStream(playback, { bvid: video.v.bvid, cid: video.cid, maxShort: login.state === 'ok' ? 1080 : 480 });
+    } catch (e) { playback.forget(); log(`高清直链拿不到，用低清：${e.message}`); }
 
-    const { result, media, via } = await withVideo({ cfg, client, video, login, log, signal }, (src) => runStoryboard({
+    const { result, media, via } = await withVideo({ cfg, client:playback, video, login, log, signal }, (src) => runStoryboard({
       ...src, ...mediaBins(cfg), from, to, ...boardLimits(to - from, 1, cells), pick: 'sharp', burn: 'index',
       transcript: 'auto', frameSource,
     }));

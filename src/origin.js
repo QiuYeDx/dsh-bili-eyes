@@ -179,36 +179,46 @@ const recall = (k) => { const d = decided.get(k); return d && Date.now() - d.at 
  * 给工具套上「谁叫的」：row = look / zoom / surf。fn(args, opts) 是原来的实现（look、lookZoom、surf）。
  * 只在 opts.source === 'tool'（她调用的）时管；whoOf(opts.exec) 给出门卫要的会话。
  */
-export function guarded(row, fn, { whoOf, loadConfig, deps = {} } = {}) {
+export function guarded(row, fn, { whoOf, loadConfig, deps = {}, windows } = {}) {
   return async (args = {}, opts = {}) => {
     if (opts.source !== 'tool') return fn(args, opts);
     const cfg = opts.cfg ?? loadConfig();
     const who = whoOf(opts.exec);
     const sid = typeof who === 'string' ? who : who?.sessionId ?? '';
     const bvid = row === 'surf' ? '' : await bvidOf(args.url, { resolve: deps.resolve });
+    const view = (origin,run) => windows && (row==='look'||row==='zoom') && origin.level==='full'
+      ? windows.view({row,args,exec:opts.exec,origin,bvid,cfg,settings:opts.cfg?null:loadConfig},run)
+      : run(opts.signal ?? opts.exec?.signal);
     if (row === 'zoom' && bvid && sid) {
       const before = recall(`${sid}|${bvid}`);
-      if (before?.level === 'full') return fn(args, { ...opts, origin: before.ask });
+      if (before?.level === 'full') {
+        const now=askLevelFor(cfg,'look',before.asker,before.chat?.type==='group'?before.chat.id:'');
+        if (now!=='full') return {text:offText('zoom',{...before,level:now}),pngs:[]};
+        return view(before,signal=>fn(args,{...opts,signal,origin:before.ask}));
+      }
       if (before) return { text: offText('zoom', before), pngs: [] };
     }
     let o;
     try { o = await judge(cfg, who, { row: row === 'zoom' ? 'look' : row, bvid, deps }); } catch { o = { asker: 'unknown', who: null, how: 'nogate', level: askLevelFor(cfg, row === 'zoom' ? 'look' : row, 'unknown'), chat: null }; }
     const knows = (bvids, how) => { if (o.asker === 'owner') rememberOwnerSeen(bvids, how, { file: deps.ownerSeenFile }); };
     knows(bvid, 'look');   // 主人发的、叫她看的：主人自己看过了，以后逛到不再推荐（设成不看的也算）
-    let level = o.level;
-    let note = '';
-    const limit = dailyLimit(cfg, o.asker);
-    if (level === 'full' && limit > 0 && o.who && row !== 'surf' && quotaUsed(o.who.id, deps) >= limit) { level = 'brief'; note = QUOTA_NOTE(o, limit); }
-    const ask = { asker: o.asker, who: o.who?.name ?? '', how: o.how, level, ...(o.chat?.type === 'group' ? { group: o.chat.id } : {}) };
-    if (row !== 'surf' && bvid && sid) remember(`${sid}|${bvid}`, { ...o, level, ask });
-    if (level === 'off' || (row === 'zoom' && level !== 'full')) {
-      record({ kind: row, source: 'tool', ok: true, skipped: true, title: bvid || String(args.direction || '随便逛逛'), ...(bvid ? { bvid } : {}), ask });
-      return { text: offText(row, { ...o, level }), pngs: [] };
-    }
-    const nextArgs = level === 'brief' ? (row === 'surf' ? { ...args, mode: 'quick' } : { ...args, brief: true }) : args;
-    const r = await fn(nextArgs, { ...opts, origin: ask });
-    if (row === 'surf') knows((r.items ?? []).map((x) => x.bvid), 'surf');   // 主人叫她逛的，挑的都会跟主人说
-    if (row === 'look' && level === 'full' && !r.cached && limit > 0 && o.who) quotaTake(o.who.id, deps);
-    return note ? { ...r, text: `${r.text}\n${note}` } : r;
+    // Permission is checked on every pickup. Only the original render spends quota.
+    return view(o, async signal => {
+      let level = o.level;
+      let note = '';
+      const limit = dailyLimit(cfg, o.asker);
+      if (level === 'full' && limit > 0 && o.who && row !== 'surf' && quotaUsed(o.who.id, deps) >= limit) { level = 'brief'; note = QUOTA_NOTE(o, limit); }
+      const ask = { asker: o.asker, who: o.who?.name ?? '', how: o.how, level, ...(o.chat?.type === 'group' ? { group: o.chat.id } : {}) };
+      if (row !== 'surf' && bvid && sid) remember(`${sid}|${bvid}`, { ...o, level, ask });
+      if (level === 'off' || (row === 'zoom' && level !== 'full')) {
+        record({ kind: row, source: 'tool', ok: true, skipped: true, title: bvid || String(args.direction || '随便逛逛'), ...(bvid ? { bvid } : {}), ask });
+        return { text: offText(row, { ...o, level }), pngs: [] };
+      }
+      const nextArgs = level === 'brief' ? (row === 'surf' ? { ...args, mode: 'quick' } : { ...args, brief: true }) : args;
+      const r = await fn(nextArgs, { ...opts, signal, origin: ask });
+      if (row === 'surf') knows((r.items ?? []).map((x) => x.bvid), 'surf');   // 主人叫她逛的，挑的都会跟主人说
+      if (row === 'look' && level === 'full' && !r.cached && limit > 0 && o.who) quotaTake(o.who.id, deps);
+      return note ? { ...r, text: `${r.text}\n${note}` } : r;
+    });
   };
 }

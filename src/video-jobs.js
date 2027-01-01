@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { applyEnv, currentConfig } from './config.js';
 import { InputError } from './url.js';
 import { readResult, writeResult } from './result-cache.js';
@@ -113,4 +113,96 @@ export async function runVideo({ key, cfg, meta, kind = 'watch', timeout, signal
   }).finally(() => { if (jobs.get(key) === job) jobs.delete(key); });
   tail = job.promise.catch(() => {});
   return join(job, signal, false);
+}
+
+// The decoder keeps its existing capacity, hourly limit and user cancellation.
+// A QQ arrival can release the foreground tool without starting a second
+// download, extra model turn or unsolicited notification when the job finishes.
+export function groupVideoWindows(open, {ttl=120000,maxJobs=12,maxBytes=24*1024*1024}={}) {
+  const active=new Set();
+  const inbound=Symbol('group delivery');
+  let held=0;
+  function remove(job,cancel=false) {
+    if (!active.delete(job)) return;
+    clearTimeout(job.timer);
+    held-=job.bytes;
+    if (cancel && !job.done) job.controller.abort(new InputError('本次分镜已取消'));
+  }
+  function expire(job,ms) {
+    clearTimeout(job.timer);
+    job.timer=setTimeout(()=>remove(job,true),ms);
+    job.timer.unref?.();
+  }
+  function start(session,digest,run) {
+    const controller=new AbortController();
+    const job={session,digest,controller,clients:0,bytes:0,done:false};
+    active.add(job);
+    expire(job,660000);
+    job.promise=Promise.resolve().then(()=>{controller.signal.throwIfAborted();return run(controller.signal);})
+      .then(value=>({value}),error=>({error})).then(out=>{
+        job.done=true;
+        if (!active.has(job)) return out;
+        const r=out.value;
+        job.bytes=(r?.pngs??[]).reduce((n,png)=>n+(png?.length??0),Buffer.byteLength(r?.text??''));
+        held+=job.bytes;
+        for(const old of active) {
+          if (held<=maxBytes) break;
+          if (old.done && !old.clients) remove(old);
+        }
+        if (held>maxBytes) remove(job);
+        else expire(job,ttl);
+        return out;
+      });
+    job.promise.catch(()=>remove(job));
+    return job;
+  }
+  async function view({row,args,exec,origin,bvid,cfg,settings},run) {
+    const session=exec?.agent?.session;
+    const signal=exec?.signal;
+    signal?.throwIfAborted();
+    if (!session?.id || !signal || exec.parent || !['look','zoom'].includes(row) || origin?.level!=='full') return run(signal);
+    let scope;
+    try {scope=open(exec);} catch { /* a host without the bridge keeps normal tool semantics */ }
+    if (!scope?.valid?.() || !scope.watch) return run(signal);
+    // Matching the same parameters alone is insufficient. Recheck the caller,
+    // permissions, account/settings and the live session on each pickup.
+    const keyOf=config=>createHash('sha256').update(JSON.stringify([row,bvid,
+      Object.keys(args).sort().map(k=>[k,args[k]]),origin.asker,origin.who?.id,origin.chat?.id,config])).digest('hex');
+    const digest=keyOf(cfg);
+    let job=Array.from(active).find(j=>j.session===session && j.digest===digest);
+    if (!job && active.size>=maxJobs) throw new InputError('待取的分镜较多，先处理现有的吧');
+    job??=start(session,digest,run);
+    job.clients++;
+    const stop=new AbortController();
+    const cancelled=AbortSignal.any([signal,job.controller.signal]);
+    let onAbort,deferred=false;
+    try {
+      const cancel=new Promise((_,reject)=>{
+        onAbort=()=>reject(cancelled.reason);
+        if(cancelled.aborted) onAbort();else cancelled.addEventListener('abort',onAbort,{once:true});
+      });
+      const watch=job.done?job.promise:Promise.resolve().then(()=>scope.watch(stop.signal))
+        .then(ready=>ready?inbound:job.promise,()=>job.promise);
+      const out=await Promise.race([job.promise,watch,cancel]);
+      cancelled.throwIfAborted();
+      if (session!==exec.agent?.session || !scope.valid() || (settings && keyOf(settings())!==digest)) throw new InputError('会话已经变化，不交付旧的分镜');
+      if (out===inbound) {
+        deferred=true;
+        return {text:JSON.stringify({state:'pending',reason:'incoming',tool:exec.name,
+          note:'群里有人发来新消息，先看未读。分镜还在处理，不能说已看过。需要时用同一工具和原参数取回，不要循环查询。'}),
+          pngs:[],pending:true};
+      }
+      if (out.error) throw out.error;
+      return out.value;
+    } finally {
+      cancelled.removeEventListener('abort',onAbort);
+      stop.abort();
+      job.clients--;
+      if (!job.clients && !deferred) remove(job,true);
+    }
+  }
+  function dispose(session) {
+    for(const job of active) if(!session || job.session===session) remove(job,true);
+  }
+  return {view,dispose};
 }

@@ -11,6 +11,7 @@ import { commentsName } from './tool-list.js';
 import { surf } from './surf.js';
 import { likeTool, favTool, commentTool, dmTool, postTool, followTool, confirmTool, inboxTool, pollInbox, makeAsk, sessionIdOf } from './interact.js';
 import { guarded } from './origin.js';
+import { groupVideoWindows } from './video-jobs.js';
 import { archive } from './archive.js';
 import { loadConfig } from './config.js';
 import { pruneResults } from './result-cache.js';
@@ -27,7 +28,9 @@ import { stickerGuide, loadStickers } from './sticker.js';
 export const name = 'dsh-bili-eyes';
 export const inject = ['tools', 'attachments'];
 
+const INTERRUPT_NOTE = '群里来信时可能先返回 pending。先处理新消息，仍需要画面就用原参数取一次，不要轮询或假装看过。';
 const LOOK_DESCRIPTION = [
+  INTERRUPT_NOTE,
   '明确只要下载到电脑时用 bili_save_video，不用本工具。要求看和保存时各做一次。',
   '看一个 B站视频：返回分镜图（根据镜头变化排版，长视频可能有多张，读字请用 bili_look_zoom）+ 每格的时间和台词，以及标题、UP、数据、标签、简介、热评、弹幕刷得最多的话和最密集的时段。',
   '什么时候用：有人在聊天里分享了 B站视频（链接、b23.tv 短链、BV 号，或「[卡片·哔哩哔哩] 标题 链接」这样的分享卡片），或者让你看看某个视频。',
@@ -38,6 +41,7 @@ const LOOK_DESCRIPTION = [
 ].join('\n');
 
 const ZOOM_DESCRIPTION = [
+  INTERRUPT_NOTE,
   '放大看 B站视频的某几秒（最多 60 秒）：格子更少、每格更大，看得清画面里的字、人脸、细节。',
   '用在 bili_look 之后：有人追问某个镜头、某句弹幕说的东西、分镜图里看不清的地方时。from/to 参考分镜里每格的时间。',
 ].join('\n');
@@ -326,7 +330,11 @@ export async function apply(ctx) {
     const reg = (spec, execute, safe = true) => disposers.push(ctx.tools.register(defineTool({ ...spec, execute, isConcurrencySafe: () => safe })));
     // 看视频、放大看、逛先过「谁叫的」（origin.js）：群里按是谁叫的定看不看、怎么看
     const whoOf = (exec) => ({ sessionId: sessionIdOf(exec), session: exec?.agent?.session ?? exec?.session ?? null });
-    const gated = (row, fn) => guarded(row, fn, { whoOf, loadConfig });
+    const windows = groupVideoWindows(exec=>ctx.bail?.('qq/group-research',exec));
+    disposers.push(()=>windows.dispose());
+    const detach = ctx.on?.('agent/disposed',({agent})=>{if(agent?.session)windows.dispose(agent.session);});
+    if (typeof detach==='function') disposers.push(detach);
+    const gated = (row, fn) => guarded(row, fn, { whoOf, loadConfig, windows });
     reg(specs.look, run(gated('look', look), 'bili-look', '看'));
     reg(specs.zoom, run(gated('zoom', lookZoom), 'bili-zoom', '看'));
     reg(specs.find, run(find, 'bili-find', '搜'));
